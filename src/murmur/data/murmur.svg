@@ -1,0 +1,26 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="tile" x2="32%" y2="100%">
+      <stop stop-color="#fff9df"/>
+      <stop offset="1" stop-color="#f6dab7"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="98" height="98" rx="25" fill="url(#tile)" stroke="#fff9df" stroke-width="1.2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.8">
+    <path stroke="#282044" d="M23 50Q50 24 77 50Q50 76 23 50Z"/>
+    <circle cx="50" cy="50" r="5.8" fill="#282044"/>
+    <path stroke="#aa3451" d="M13 46v8M87 46v8"/>
+    <g id="voice" stroke-width="4.3">
+      <path stroke="#aa3451" d="M19.2 36.44v-13.74"/>
+      <path stroke="#c1472a" d="M26.9 31.87v-15"/>
+      <path stroke="#812443" d="M34.6 28.61v-14.16"/>
+      <path stroke="#c1472a" d="M42.3 26.65v-13.74"/>
+      <path stroke="#aa3451" d="M50 26.00v-9.82"/>
+      <path stroke="#c1472a" d="M57.7 26.65v-10.24"/>
+      <path stroke="#812443" d="M65.4 28.61v-6.04"/>
+      <path stroke="#c1472a" d="M73.1 31.87v-5.48"/>
+      <path stroke="#aa3451" d="M80.8 36.44v-2.96"/>
+    </g>
+    <use xlink:href="#voice" transform="rotate(180 50 50)"/>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+singleton Theme 1.0 Theme.qml
+Dial 1.0 Dial.qml
+IconButton 1.0 IconButton.qml
+Icon 1.0 Icon.qml
+Main 1.0 Main.qml
+Reader 1.0 Reader.qml
+ReadingText 1.0 ReadingText.qml
+ReaderSettings 1.0 ReaderSettings.qml
+Segmented 1.0 Segmented.qml
+Settings 1.0 Settings.qml
+ShortcutRow 1.0 ShortcutRow.qml
+Sigil 1.0 Sigil.qml
+Tip 1.0 Tip.qml
+VoiceCard 1.0 VoiceCard.qml
+Waveform 1.0 Waveform.qml
