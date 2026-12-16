@@ -23,8 +23,16 @@ Window {
     readonly property var shortcutText: backend.shortcutList.length && backend.shortcutList[0].combo
                                         ? backend.keyText(backend.shortcutList[0].combo).replace(/\+/g, " ") : ""
 
-    onClosing: backend.setSettingsOpen(false)
-    Shortcut { sequence: "Esc"; onActivated: page.close() }
+    onClosing: {
+        document.close()
+        backend.setSettingsOpen(false)
+    }
+    OpenDocument {
+        id: document
+        onSaved: { tabs.current = 3; library.showSaved() }
+    }
+    Shortcut { sequences: [StandardKey.Open]; enabled: !document.visible; onActivated: document.start(false, null) }
+    Shortcut { sequence: "Esc"; enabled: !document.visible; onActivated: page.close() }
     onActiveFocusItemChanged: {
         const item = activeFocusItem
         if (!item) return
@@ -99,32 +107,26 @@ Window {
         }
     }
 
-    Rectangle {
-        anchors.left: header.left
-        anchors.leftMargin: 252
-        y: 33
-        width: 146; height: 32; radius: 16
-        visible: backend.canResume
-        activeFocusOnTab: true
-        Accessible.role: Accessible.Button
-        Accessible.name: "Resume reading"
-        Accessible.onPressAction: backend.resume()
-        Keys.onSpacePressed: backend.resume()
-        Keys.onReturnPressed: backend.resume()
-        color: resumeMouse.containsMouse ? Theme.haze : Theme.dusk
-        border.color: activeFocus ? Theme.paper : Theme.rimHover
-        Text {
-            anchors.centerIn: parent
-            text: "Resume reading"
-            font.family: Theme.sans
-            font.pixelSize: 14
-            color: Theme.lamp
+    Row {
+        x: header.x + title.x + title.width + 17
+        y: header.y + (title.height - height) / 2
+        spacing: 4
+        Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            width: 1; height: 18
+            color: Theme.rimHover
         }
-        MouseArea {
-            id: resumeMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
+        ActionButton {
+            text: "Open"
+            compact: true
+            glyph: "folder"
+            onClicked: document.start(false, null)
+        }
+        ActionButton {
+            text: "Resume"
+            compact: true
+            glyph: "play"
+            visible: backend.canResume
             onClicked: backend.resume()
         }
     }
@@ -133,17 +135,25 @@ Window {
         id: tabs
         anchors.right: side.right
         y: 38
-        options: ["Reader", "Display", "Voices"]
+        options: ["Reader", "Display", "Voices", "Library"]
         label: "Settings section"
         height: 42
-        pad: 46
+        pad: 32
         onChosen: (i) => current = i
     }
 
     ReaderSettings {
         anchors.fill: voices
-        visible: page.visible && tabs.current !== 2
+        visible: page.visible && tabs.current < 2
         displayOptions: tabs.current === 1
+    }
+
+    Library {
+        id: library
+        anchors.fill: voices
+        visible: tabs.current === 3
+        onAddRequested: document.start(true, null)
+        onEditRequested: item => document.start(true, item)
     }
 
     // voices

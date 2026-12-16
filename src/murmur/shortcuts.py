@@ -20,6 +20,8 @@ ACTIONS = {
     # unbound until the user picks keys in settings
     "murmur-back": ("Previous sentence", "back", 0),
     "murmur-next": ("Next sentence", "next", 0),
+    "murmur-previous": ("Previous reading", "previous", 0),
+    "murmur-skim": ("Toggle skim", "skim", 0),
 }
 # Qt key codes beyond ASCII, with their GTK accelerator names and Windows virtual-key codes
 NAMED = {0x01000010: ("Home", 0x24), 0x01000011: ("End", 0x23), 0x01000012: ("Left", 0x25),

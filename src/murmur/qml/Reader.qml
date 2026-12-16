@@ -6,8 +6,9 @@ import QtQuick.Window
 Window {
     id: reader
     title: "murmur"
-    width: backend.display.width
-    height: 2 * stage.anchors.margins + (viewport.visible ? 2 * viewport.y + viewport.height : 7) + deck.height + 7
+    readonly property bool expanded: backend.article && backend.display.articles && backend.display.lines > 0
+    width: Math.min(Screen.desktopAvailableWidth, expanded ? Math.max(760, backend.display.width) : backend.display.width)
+    height: 2 * stage.anchors.margins + (viewport.visible ? viewport.frameHeight + (expanded ? 24 : 40) : 7) + deck.height + 7
     color: "transparent"
     // a tool window keeps it off the Windows taskbar; on macOS it would hide whenever another app is active
     flags: (Qt.platform.os === "windows" ? Qt.Tool : Qt.Window) | Qt.FramelessWindowHint
@@ -18,17 +19,23 @@ Window {
     readonly property string st: backend.state
     // the voice name and speed make way for download progress and errors
     readonly property bool busy: st === "downloading" || st === "loading" || st === "error"
-    // Wayland compositors place windows themselves, KDE's from the rule setup writes
+    // Wayland compositors place windows themselves, KDE's from the rule and script setup writes
     property bool pinned: false
 
     function pin() {
-        const area = backend.screenArea()
-        x = area.x + area.width - width - 8
-        y = area.y + area.height - height - 8
+        if (pinned) {
+            const area = backend.screenArea()
+            x = area.x + area.width - width - 8
+            y = area.y + area.height - height - 8
+        } else if (visible && Qt.platform.pluginName !== "wayland") {
+            // a long article grows a dragged reader, so keep it on its screen
+            x = Math.max(Screen.virtualX, Math.min(x, Screen.virtualX + Screen.width - width))
+            y = Math.max(Screen.virtualY, Math.min(y, Screen.virtualY + Screen.height - height))
+        }
     }
     // the size settles after showing, so the corner holds until the reader is dragged
-    onWidthChanged: if (pinned) pin()
-    onHeightChanged: if (pinned) pin()
+    onWidthChanged: pin()
+    onHeightChanged: pin()
 
     onShownChanged: {
         if (shown) {
@@ -92,11 +99,12 @@ Window {
 
         ReadingText {
             id: viewport
+            passage: true
             visible: backend.display.lines > 0
             // large text with many lines would run past the bottom of a small or scaled-up screen
-            lines: Math.max(1, Math.min(backend.display.lines,
+            lines: Math.max(1, Math.min(reader.expanded ? 15 : backend.display.lines,
                                         Math.floor((Screen.desktopAvailableHeight - 200) / (lineHeight || 30))))
-            y: 20
+            y: reader.expanded ? 16 + Math.max(0, Math.round((frameHeight - height) / 2)) : 20
             width: parent.width
             text: backend.text
             wordStart: backend.wordStart
@@ -146,6 +154,7 @@ Window {
                 anchors.margins: 14
                 height: 34
                 envelope: backend.envelope
+                step: backend.envelopeStep
                 elapsed: backend.elapsed
                 total: backend.total
                 onSeek: (f) => backend.seek(f)
@@ -164,17 +173,18 @@ Window {
                 x: 18
                 anchors.verticalCenter: controls.verticalCenter
                 spacing: 9
+                readonly property real labelSpace: controls.x - x - 8 - speedLabel.implicitWidth
+                                                   - (status.text ? status.implicitWidth + spacing : 0)
                 // one baseline for every label, with capitals centered on the sigil
                 readonly property real labelBaseline: height / 2 + Math.round(nameMetrics.capitalHeight / 2)
                 FontMetrics { id: nameMetrics; font: voiceName.font }
                 Sigil {
-                    visible: reader.width >= 600 && !reader.busy
+                    visible: voiceName.visible && parent.labelSpace >= width + voiceName.implicitWidth + 2 * parent.spacing
                     width: 32; height: 32
                     anchors.verticalCenter: parent.verticalCenter
                     points: {
                         if (!Theme.motion) return []
-                        const at = Math.floor(backend.elapsed / wave.step)
-                        return Array.from({length: 22}, (_, i) => 0.35 + 0.65 * (wave.envelope[at + i - 11] || 0))
+                        return backend.levels.map(v => 0.35 + 0.65 * v)
                     }
                     lit: true
                     core: Theme.deckCore
@@ -187,7 +197,7 @@ Window {
                     id: voiceName
                     anchors.baseline: parent.top
                     anchors.baselineOffset: parent.labelBaseline
-                    visible: !reader.busy && (reader.width >= 600 || reader.st === "speaking" || reader.st === "paused")
+                    visible: !reader.busy && parent.labelSpace >= implicitWidth + parent.spacing
                     text: backend.voice.slice(3, 4).toUpperCase() + backend.voice.slice(4)
                     color: Theme.deckText
                     font.family: Theme.sans
@@ -195,6 +205,7 @@ Window {
                     font.weight: Font.DemiBold
                 }
                 Text {
+                    id: speedLabel
                     anchors.baseline: parent.top
                     anchors.baselineOffset: parent.labelBaseline
                     visible: !reader.busy
@@ -238,6 +249,23 @@ Window {
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 9
                 spacing: 3
+                IconButton {
+                    deck: true
+                    visible: backend.canResume
+                    icon: "history"
+                    tip: "Return to previous reading"
+                    onClicked: backend.resume()
+                }
+                IconButton {
+                    deck: true
+                    visible: backend.canSkim && reader.st !== "error"
+                    icon: "skim"
+                    accent: backend.skimming
+                    Accessible.checkable: true
+                    Accessible.checked: backend.skimming
+                    tip: backend.skimming ? "Read in full from here" : "Skim paragraph openings"
+                    onClicked: backend.toggleSkim()
+                }
                 IconButton { deck: true; visible: reader.st !== "error"; icon: "previous"; tip: "Previous sentence"; onClicked: backend.sentence(-1) }
                 IconButton { deck: true; visible: reader.st !== "error"; icon: "repeat"; tip: "Repeat sentence"; onClicked: backend.sentence(0) }
                 IconButton { deck: true; visible: reader.st !== "error"; icon: "next"; tip: "Next sentence"; onClicked: backend.sentence(1) }

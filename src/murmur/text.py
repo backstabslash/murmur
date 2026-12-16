@@ -1,17 +1,24 @@
+import hashlib
 import re
 import unicodedata
+from dataclasses import dataclass
+from functools import cached_property
 
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
-LIST_MARK = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+# marks a number that came from a real <ol>
+ORDINAL = "\ue013"
+LIST_MARK = re.compile(r"^(\s*)([-*+•●◦▪]|\d+[.)])\s+")
 HEADING = re.compile(r"^\s*#{1,6}\s+")
 QUOTE = re.compile(r"^\s*>\s?")
 RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
 LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
-URL = re.compile(r"https?://[^\s<>()\[\]]*[^\s<>()\[\].,;:!?'\"]")
+URL = re.compile(r"https?://[^\s<>`\x1a]*[^\s<>`\x1a.,;:!?'\")\]]", re.IGNORECASE)
 INLINE_CODE = re.compile(r"`([^`]+)`")
 # only at word edges, so snake_case and 2*3*4 survive
 EMPHASIS = re.compile(r"(?<![\w*])(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?![\w*])")
+# HTML emphasis arrives in private-use marks, so asterisks and underscores in the page stay literal
+MARKED = re.compile("([\ue010\ue011])([^\ue010-\ue012]+)\ue012")
 ARROW = re.compile(r"(?<=\w)\s*[→⇒⟶➜➔]\s*(?=\w)")
 
 
@@ -36,75 +43,146 @@ def _symbols(line: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", line)
 
 
-def _inline(line: str) -> str:
-    line = LINK.sub(r"\1", line)
-    parts = INLINE_CODE.split(line)
-    for i, part in enumerate(parts):
-        if i % 2:
-            parts[i] = _speak_code(part)
-        else:
-            parts[i] = EMPHASIS.sub(r"\2", URL.sub("a link", part)).replace("**", "")
-    return _symbols("".join(parts)).strip()
+@dataclass(frozen=True)
+class Passage:
+    text: str
+    styles: tuple[tuple[int, int, str], ...] = ()
+    source: str = ""
+
+    @cached_property
+    def key(self):
+        return hashlib.sha256((self.source + "\0" + self.text).encode()).hexdigest()
+
+    def narration(self) -> str:
+        # Keep character offsets identical for speech, highlighting and double-clicks.
+        parts = []
+        last = 0
+        for start, end, style in self.styles:
+            if style == "marker" and last <= start < end <= len(self.text):
+                parts.extend((self.text[last:start], " " * (end - start)))
+                last = end
+        return "".join(parts) + self.text[last:]
 
 
-def from_markdown(md: str) -> str:
-    """Agent reply markdown to plain text worth hearing: one paragraph per line."""
-    out: list[str] = []
+def _inline(line: str, offset: int, styles: list, selection: bool, emphasis: re.Pattern | None) -> str:
+    line = line.replace("\x1a", "")
+    if not selection:
+        line = LINK.sub(r"\1", line)
+    codes = (URL.sub("a link", code) for code in INLINE_CODE.findall(line))
+    codes = iter([_symbols(code if selection else _speak_code(code)) for code in codes])
+    # code spans are masked while matching, so emphasis can enclose them
+    masked = _symbols(URL.sub("a link", INLINE_CODE.sub("\x1a", line)))
+
+    def restore(part):
+        return re.sub("\x1a", lambda _: next(codes), part)
+
+    out = ""
+    last = 0
+    for match in emphasis.finditer(masked) if emphasis else ():
+        out += restore(masked[last:match.start()])
+        start = offset + len(out)
+        out += restore(match[2])
+        styles.append((start, offset + len(out), "bold" if match[1] in ("**", "__", "\ue010") else "italic"))
+        last = match.end()
+    out += restore(masked[last:])
+    return re.sub("[\ue010-\ue012]", "", out)
+
+
+def _markdown_lines(source: str, fences: bool):
     fence = ""
     in_table = False
-    for raw in md.splitlines():
-        if m := FENCE.match(raw):
+    for raw in source.splitlines():
+        m = FENCE.match(raw)
+        if m and not fences:
+            if not any(ch.isalnum() for ch in m[2]):
+                yield ""
+                continue
+        elif m:
             if not fence:
-                out.append("(code skipped)")
                 fence = m[1]
-                continue
-            # only a bare fence of the same kind, at least as long, closes the block
-            if m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
+                yield ""
+                yield "(code skipped)"
+                in_table = False
+            elif m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
                 fence = ""
-                continue
+            continue
         if fence:
             continue
         if TABLE_ROW.match(raw):
             if not in_table:
-                out.append("(table skipped)")
+                yield ""
+                yield "(table skipped)"
             in_table = True
             continue
         in_table = False
-        if RULE.match(raw):
-            continue
-        line = QUOTE.sub("", raw)
-        heading = bool(HEADING.match(line))
-        is_block_start = heading or bool(LIST_MARK.match(line))
-        line = _inline(LIST_MARK.sub("", HEADING.sub("", line)))
-        if heading:
-            out += [line, ""]
-        elif not line:
-            out.append("")
-        elif is_block_start or not out or not out[-1] or out[-1].startswith("("):
-            out.append(line)
-        else:
-            out[-1] += " " + line
-    return "\n".join(p for p in out if p)
+        yield "" if RULE.match(raw) else QUOTE.sub("", raw)
 
 
-def from_selection(sel: str) -> str:
-    """Terminal selections carry hard wraps and indentation; rejoin them into paragraphs."""
-    out: list[str] = []
+def _parse(source: str, selection: bool, emphasis: re.Pattern | None, fences: bool = True,
+           html: bool = False) -> Passage:
+    out = []
+    styles = []
+    length = 0
     fresh = True
-    for raw in sel.replace("\r", "").splitlines():
-        line = raw.strip()
-        if not line:
+    listing = False
+    number = None
+    for raw in source.splitlines() if selection else _markdown_lines(source, fences):
+        ordinal = html and raw.lstrip().startswith(ORDINAL)
+        if html:
+            raw = raw.replace(ORDINAL, "")
+        heading = HEADING.match(raw)
+        bullet = LIST_MARK.match(raw)
+        if bullet and bullet[2][0].isdigit():
+            value = int(bullet[2][:-1])
+            # in plain text "1969. " or "404. " is prose unless it continues a list
+            if not (ordinal if html else value < 100 or number == value - 1):
+                bullet = None
+            else:
+                number = value
+        if (bullet and not selection and bullet[2][0].isdigit() and int(bullet[2][:-1]) != 1
+                and not (fresh or listing or re.search(r"[.!?:]$", out[-1].rstrip()))):
+            # a wrapped line can start with "1998. ", which is not a list item
+            bullet = None
+        prefix = ""
+        if heading:
+            raw = raw[heading.end():]
+        elif bullet:
+            marker = bullet[2] if bullet[2][0].isdigit() else "•"
+            prefix = " " * min(12, len(bullet[1].expandtabs(2))) + marker + " "
+            raw = raw[bullet.end():]
+        sep = "" if not out else "\n" if fresh or heading or bullet else " "
+        start = length + len(sep)
+        content = start + len(prefix)
+        line = _inline(raw.strip(), content, styles, selection, emphasis)
+        if not line.strip():
             fresh = True
+            listing = False
             continue
-        bullet = re.match(r"^(?:[-*+•●◦▪]|\d+[.)])\s+", line)
-        # selections are already rendered text, so only links and symbols change
-        line = _symbols(URL.sub("a link", line[bullet.end():] if bullet else line)).strip()
-        if fresh or bullet:
-            out.append(line)
-        else:
-            out[-1] += " " + line
-        fresh = False
-    return "\n".join(p for p in out if p)
+        listing = bool(bullet) or listing and not (fresh or heading)
+        out.extend((sep, prefix, line))
+        length = content + len(line)
+        if prefix:
+            styles.append((start, content, "marker"))
+        if heading:
+            styles.append((content, length, "title" if heading[0].count("#") == 1 else "heading"))
+        fresh = bool(heading or line in ("(code skipped)", "(table skipped)"))
+    return Passage("".join(out), tuple(styles))
+
+
+def from_markdown(md: str) -> Passage:
+    return _parse(md, selection=False, emphasis=EMPHASIS)
+
+
+def from_plain(source: str) -> Passage:
+    return _parse(source, selection=False, emphasis=EMPHASIS, fences=False)
+
+
+def from_selection(sel: str) -> Passage:
+    return _parse(sel, selection=True, emphasis=None)
+
+
+def from_html(content: str) -> Passage:
+    return _parse(content, selection=True, emphasis=MARKED, html=True)
 
 
 def is_english(text: str) -> bool:

@@ -2,6 +2,10 @@ import QtQuick
 
 Item {
     id: view
+    property bool passage: false
+    function shade() {
+        if (passage) backend.shadeSkim(body.textDocument, Theme.type, Qt.alpha(Theme.type, 0.53), Theme.emphasis)
+    }
     property string text: ""
     property int wordStart: -1
     property int wordEnd: -1
@@ -9,7 +13,8 @@ Item {
     readonly property int spacing: backend.display.spacing
     function spaceLines() {
         backend.spaceLines(body.textDocument, 100 + spacing * 12)
-        follow()
+        shade()
+        Qt.callLater(measure)
     }
     onSpacingChanged: Qt.callLater(spaceLines)
     Component.onCompleted: Qt.callLater(spaceLines)
@@ -17,11 +22,47 @@ Item {
     property int activeLine: -1
     property int activeLines: 1
     readonly property var phrases: backend.highlight === "phrase" ? groupPhrases(text, backend.speed) : []
-    readonly property int lastPage: Math.max(0, body.lineCount - lines)
+    property var starts: [0]
+    function measure() {
+        starts = backend.lineStarts(body.textDocument)
+        firstLine = Math.min(firstLine, lastPage)
+        activeLine = -1
+        follow()
+    }
+    function lineAt(pos) {
+        let lo = 0, hi = starts.length
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1
+            if (starts[mid] <= pos) lo = mid + 1
+            else hi = mid
+        }
+        return Math.max(0, lo - 1)
+    }
+    function lineTop(line) {
+        return line < 0 ? 0 : line >= starts.length || starts[line] > body.length ? body.contentHeight : body.positionToRectangle(starts[line]).y
+    }
+    function lineBottom(line) {
+        if (line < 0 || line >= starts.length || starts[line] > body.length) return body.contentHeight
+        const rect = body.positionToRectangle(starts[line])
+        return rect.y + rect.height
+    }
+    readonly property real frameHeight: Math.ceil(Math.min(body.contentHeight, lines * lineHeight))
+    readonly property int lastPage: {
+        let line = Math.max(0, starts.length - lines)
+        while (line < starts.length - 1 && body.contentHeight - lineTop(line) > frameHeight) line++
+        return line
+    }
+    readonly property int pageEnd: {
+        let end = Math.min(starts.length, firstLine + lines)
+        while (end > firstLine + 1 && lineBottom(end - 1) - offset > frameHeight) end--
+        while (end < starts.length && lineBottom(end) - offset <= frameHeight) end++
+        return end
+    }
     readonly property real lineHeight: body.contentHeight / Math.max(1, body.lineCount)
+    readonly property real offset: lineTop(firstLine)
     signal jump(int position)
     // short texts shrink the window instead of floating in empty lines
-    height: Math.round(lineHeight * Math.min(lines, Math.max(1, body.lineCount)))
+    height: Math.ceil(lineBottom(pageEnd - 1) - offset)
     clip: true
 
     function follow() {
@@ -44,15 +85,15 @@ Item {
                 end = phrases[lo].end
             }
         }
-        const line = Math.round(body.positionToRectangle(start).y / lineHeight)
-        const last = Math.round(body.positionToRectangle(end - 1).y / lineHeight)
+        const line = lineAt(start)
+        const last = lineAt(end - 1)
         const span = last - line + 1
-        const focus = span > lines ? Math.round(body.positionToRectangle(wordStart).y / lineHeight) : line
+        const focus = span > lines ? lineAt(wordStart) : line
         if (focus !== activeLine || span !== activeLines || firstLine > lastPage) {
             activeLine = focus
             activeLines = span
             const bottom = span > lines ? focus : last
-            if (!browsing.running && (focus < firstLine || bottom >= firstLine + lines - 1 || firstLine > lastPage))
+            if (!browsing.running && (focus < firstLine || bottom >= pageEnd - 1 || firstLine > lastPage))
                 firstLine = Math.max(0, Math.min(lastPage, focus - Math.floor((lines - Math.min(span, lines)) / 2)))
         }
         if (backend.highlight === "line")
@@ -97,15 +138,17 @@ Item {
 
     onWordStartChanged: Qt.callLater(follow)
     onWordEndChanged: Qt.callLater(follow)
-    onWidthChanged: Qt.callLater(follow)
-    onLinesChanged: Qt.callLater(follow)
+    onWidthChanged: Qt.callLater(measure)
+    onLinesChanged: Qt.callLater(measure)
     onTextChanged: {
+        starts = [0]
         firstLine = 0
         activeLine = -1
         Qt.callLater(spaceLines)
     }
     Connections {
         target: backend
+        function onSkimChanged() { Qt.callLater(view.shade) }
         function onSettingsChanged() { Qt.callLater(view.follow) }
         function onStateChanged() { if (backend.state === "speaking" && browsing.running) browsing.triggered() }
     }
@@ -138,16 +181,21 @@ Item {
     Item {
         width: parent.width
         height: body.height
-        y: Math.round(Math.max(0, (view.height - height) / 2) - view.firstLine * view.lineHeight)
+        y: Math.round(Math.max(0, (view.height - height) / 2) - view.offset)
         Behavior on y { NumberAnimation { duration: Theme.motion ? 220 : 0; easing.type: Easing.OutCubic } }
 
         Rectangle {
             id: band
             visible: view.activeLine >= 0
             x: 13
-            y: Math.round(view.activeLine * view.lineHeight)
+            y: Math.round(view.lineTop(view.activeLine))
             width: parent.width - 26
-            height: view.lineHeight * (view.activeLines > view.lines ? 1 : view.activeLines)
+            readonly property int last: view.activeLine + (view.activeLines > view.lines ? 0 : view.activeLines - 1)
+            height: {
+                if (!visible || last >= view.starts.length || view.starts[last] > body.length) return 0
+                const rect = body.positionToRectangle(view.starts[last])
+                return rect.y + rect.height - y
+            }
             radius: 6
             gradient: Gradient {
                 orientation: Gradient.Horizontal
@@ -178,8 +226,11 @@ Item {
             font.hintingPreference: Font.PreferVerticalHinting
             font.letterSpacing: view.spacing * backend.readerSize * 0.025
             font.wordSpacing: view.spacing * backend.readerSize * 0.09
+            onContentHeightChanged: Qt.callLater(view.measure)
+            onLineCountChanged: Qt.callLater(view.measure)
             onFontChanged: Qt.callLater(view.spaceLines)
             color: Theme.type
+            onColorChanged: Qt.callLater(view.shade)
             // a tint behind the phrase marks it without relying on hue alone
             selectionColor: Qt.alpha(Theme.emphasis, Theme.scheme === 2 ? 0.14 : 0.2)
             selectedTextColor: Theme.emphasis

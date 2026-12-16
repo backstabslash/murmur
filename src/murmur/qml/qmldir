@@ -13,3 +13,6 @@ Sigil 1.0 Sigil.qml
 Tip 1.0 Tip.qml
 VoiceCard 1.0 VoiceCard.qml
 Waveform 1.0 Waveform.qml
+ActionButton 1.0 ActionButton.qml
+OpenDocument 1.0 OpenDocument.qml
+Library 1.0 Library.qml

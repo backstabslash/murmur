@@ -12,6 +12,7 @@ else:
 BIN = Path.home() / ".local/bin" / ("murmur.exe" if sys.platform == "win32" else "murmur")
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "murmur" / "settings.json"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "murmur"
+LIBRARY = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "murmur" / "library.sqlite3"
 LAST_REPLY = CACHE / "last-reply.md"
 LOG = CACHE / "daemon.log"
 KEYS = CONFIG.parent / "shortcuts.json"

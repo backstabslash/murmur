@@ -1,4 +1,5 @@
 """Per-platform wiring: the app launcher, global shortcuts and, on KDE, a KWin rule for the reader window."""
+import json
 import os
 import plistlib
 import shlex
@@ -65,6 +66,24 @@ def kwin_rule(x: int, y: int):
                     "--method", "org.kde.KWin.reconfigure"], capture_output=True)
 
 
+def kwin_script():
+    """Long articles grow the reader, which KWin would otherwise extend past the screen edge."""
+    package = HOME / ".local/share/kwin/scripts/murmur"
+    (package / "contents/code").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).parent / "data/kwin-reader.js", package / "contents/code/main.js")
+    (package / "metadata.json").write_text(json.dumps({
+        "KPackageStructure": "KWin/Script", "X-Plasma-API": "javascript",
+        "KPlugin": {"Id": "murmur", "Name": "murmur reader", "License": "MIT",
+                    "Description": "Keeps the murmur reader in its corner as it grows"},
+    }, indent=2))
+    subprocess.run(["kwriteconfig6", "--file", str(HOME / ".config/kwinrc"), "--group", "Plugins",
+                    "--key", "murmurEnabled", "true"], check=True)
+    # reload so a reinstall replaces the running copy
+    scripting = ["gdbus", "call", "--session", "--dest", "org.kde.KWin", "--object-path", "/Scripting", "--method"]
+    subprocess.run([*scripting, "org.kde.kwin.Scripting.unloadScript", "murmur"], capture_output=True)
+    subprocess.run([*scripting, "org.kde.kwin.Scripting.start"], capture_output=True)
+
+
 def keys_text() -> str:
     return "\n".join(f"  {QKeySequence(default).toString(QKeySequence.NativeText) or '(optional)':<16} {BIN} {cmd}"
                      for _, cmd, default in shortcuts.ACTIONS.values())
@@ -88,6 +107,7 @@ def linux(app: QGuiApplication):
         subprocess.run(["kbuildsycoca6"], capture_output=True)
         area = app.primaryScreen().availableGeometry()
         kwin_rule(area.right() - WIDTH - MARGIN, area.bottom() - HEIGHT - MARGIN)
+        kwin_script()
     if kind:
         print("murmur is set up. Open murmur from the app launcher for voice, speed and shortcut settings.")
     else:

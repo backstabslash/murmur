@@ -91,6 +91,7 @@ Flickable {
                     { key: "timing", label: "Highlight timing", choices: ["Earlier", "In sync", "Later"], values: [150, 0, -150] },
                     { key: "width", label: "Window width", choices: ["Narrow", "Standard", "Wide"], values: [520, 600, 760] },
                     { key: "lines", label: "Visible lines", choices: ["Audio only", "3", "5", "7"], values: [0, 3, 5, 7] },
+                    { key: "articles", label: "Long articles", choices: ["Use window settings", "Expand"] },
                     { key: "controls", label: "Player controls", choices: ["Always visible", "Fade while reading"] },
                     { key: "motion", label: "Motion", choices: ["Reduced", "Full"] }
                 ]

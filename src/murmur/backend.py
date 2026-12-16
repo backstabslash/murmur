@@ -1,21 +1,31 @@
+from array import array
 from bisect import bisect_left, bisect_right
+from http.client import HTTPException
 import re
+import sqlite3
 import sys
 import threading
+import time
 
 import numpy as np
-from PySide6.QtCore import Property, QObject, QRect, QTimer, Signal, Slot
-from PySide6.QtGui import QGuiApplication, QKeySequence, QTextBlockFormat, QTextCursor
+from PySide6.QtCore import Property, QObject, QRect, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeySequence, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat
 from PySide6.QtQuick import QQuickTextDocument
+from PySide6.QtWidgets import QFileDialog
 
-from . import paths, shortcuts
+from . import paths, shortcuts, sources
 from .engine import ENVELOPE_STEP, VOICES, Engine, sentences
+from .library import Library
+from .reading import Bookmark, Skim
+from .text import Passage, is_english
 
 ACCENTS = {"a": "American", "b": "British"}
 WORDS_PER_SECOND = 2.7
+ENVELOPE_BUCKETS = 2048
+PLACE = ("position", "skim", "finished", "size")
 DISPLAY = {
     "theme": 0, "focus": 0, "spacing": 0, "width": 600, "lines": 5,
-    "timing": 0, "motion": 1, "controls": 0,
+    "timing": 0, "motion": 1, "controls": 0, "articles": 1,
 }
 PREVIEW = "Hi, I'm {name}. This is how I sound when I read to you."
 
@@ -29,7 +39,12 @@ def _sigils(engine: Engine) -> dict[str, list[float]]:
 
 
 class Backend(QObject):
-    resumeChanged = Signal()
+    sourceFinished = Signal(str)
+    _sourceLoaded = Signal(object, object, str)
+    libraryChanged = Signal()
+    placesChanged = Signal()
+    historyChanged = Signal()
+    skimChanged = Signal()
     textChanged = Signal()
     wordChanged = Signal()
     stateChanged = Signal()
@@ -44,12 +59,34 @@ class Backend(QObject):
     def __init__(self, engine: Engine):
         super().__init__()
         self.engine = engine
+        self._pending = None
+        self._sourceLoaded.connect(self._source_ready)
         self.settings = paths.load_settings()
         engine.player.volume = self.settings["volume"]
-        self._resume = None
+        self._history: list[Bookmark] = []
+        self._library = None
+        self._saved = []
+        self._places = {}
+        self._last_checkpoint = None
+        self._library_error = ""
+        self._save_details = None
+        if paths.LIBRARY.exists():
+            try:
+                self._library = Library(paths.LIBRARY)
+                self._saved, self._places = self._split(self._library.saved())
+                if self.keepHistory:
+                    self._history = self._library.recent()
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self._library_error = str(error)
+        self._passage = Passage("")
+        self._source = ""
+        self._skim: Skim | None = None
+        self._skimming = False
+        self._paused_at = None
         self._last_selection = ""
         self._error = ""
         self._sentences = []
+        self._word_ends = array("I")
         self._text = ""
         self._astral = []
         self._word = (-1, -1)
@@ -59,7 +96,7 @@ class Backend(QObject):
         self._envelope_len = 0
         # the clock and waveform span the whole text: earlier jobs' word starts and loudness before this job
         self._marks: list[tuple[float, int]] = []
-        self._prefix: list[float] = []
+        self._prefix = np.empty(0)
         self._offset = 0.0
         self._timeline_speed: float | None = None
         self._absorbed = 0
@@ -70,24 +107,262 @@ class Backend(QObject):
         self.ticker = QTimer(self, interval=33, timeout=self._tick)
         self.idle = QTimer(self, singleShot=True, timeout=self._idle_quit)
         self._arm_idle()
+        self._autosave = QTimer(self, interval=10000, timeout=self.checkpoint)
+        self._autosave.start()
+
+    # library
+
+    saved = Property(list, lambda s: s._saved, notify=libraryChanged)
+    # kept apart from saved so autosaving a place doesn't rebuild the list and lose its scroll and focus
+    places = Property("QVariantMap", lambda s: s._places, notify=placesChanged)
+    libraryError = Property(str, lambda s: s._library_error, notify=libraryChanged)
+    keepHistory = Property(bool, lambda s: s.settings.get("keep_history", False), notify=settingsChanged)
+    currentKey = Property(str, lambda s: s._passage.key if s.active() else "", notify=historyChanged)
+    currentSource = Property(str, lambda s: s._passage.source, notify=textChanged)
+
+    def _store(self):
+        if self._library is None:
+            self._library = Library(paths.LIBRARY)
+        return self._library
+
+    @staticmethod
+    def _split(rows):
+        return ([{k: v for k, v in row.items() if k not in PLACE} for row in rows],
+                {row["id"]: {k: row[k] for k in PLACE} for row in rows})
+
+    def _refresh(self):
+        saved, places = self._split(self._library.saved())
+        if self._saved != saved or self._library_error:
+            self._saved = saved
+            self._library_error = ""
+            self.libraryChanged.emit()
+        if self._places != places:
+            self._places = places
+            self.placesChanged.emit()
+
+    def _entry(self, key):
+        if key == self.currentKey and key:
+            return Bookmark(self._passage, self._place(self._position()), self._skimming, interrupted=False)
+        return next((e for e in self._history if e.passage.key == key), None)
+
+    @Slot(str, str, str, result=str)
+    def saveReading(self, key, title, notes):
+        try:
+            entry = self._entry(key)
+            if entry is None and any(item["id"] == key for item in self._saved):
+                entry = self._store().get(key)
+            if not entry:
+                return "This reading is no longer available."
+            self._store().save(entry, title, notes)
+            self._refresh()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            return str(error)
+        return ""
+
+    @Slot(str, result=str)
+    def removeSaved(self, key):
+        try:
+            self._store().remove(key)
+            self._refresh()
+        except (OSError, sqlite3.Error) as error:
+            return str(error)
+        return ""
+
+    @Slot(str)
+    def playSaved(self, key):
+        try:
+            if key == self.currentKey:
+                if self.engine.player.paused:
+                    self.togglePause()
+                return
+            entry = self._store().get(key)
+            self.read(entry.passage, entry.position, entry.skim)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._library_error = str(error)
+            self.libraryChanged.emit()
+
+    @Slot(bool)
+    def setKeepHistory(self, enabled):
+        try:
+            if enabled:
+                self._store()
+            self._save(keep_history=enabled)
+        except (OSError, sqlite3.Error) as error:
+            self.settings["keep_history"] = not enabled
+            self._library_error = str(error)
+            self.libraryChanged.emit()
+            return
+        self._sync(self._entry(self.currentKey))
+
+    @Slot()
+    def checkpoint(self):
+        if not self.active() or not (self.keepHistory or any(row["id"] == self.currentKey for row in self._saved)):
+            return
+        entry = self._entry(self.currentKey)
+        if entry != self._last_checkpoint:
+            self._sync(entry)
+
+    def _sync(self, entry=None):
+        if not self.keepHistory and not self._library:
+            return
+        recent = list(self._history) if self.keepHistory else []
+        if self.keepHistory and entry and (not recent or recent[0].passage.key != entry.passage.key):
+            recent.insert(0, entry)
+        try:
+            self._store().sync(recent[:10], entry)
+            self._last_checkpoint = entry
+            self._refresh()
+        except (OSError, sqlite3.Error) as error:
+            self._library_error = str(error)
+            self.libraryChanged.emit()
 
     # reading
 
-    def read(self, text: str, start: int = 0, preview: str | None = None):
-        # settings changes and jumps within the same reading keep a pause
-        paused = preview is None and text == self._text and self._reader_shown and self.engine.player.paused
+    @Slot(result=QUrl)
+    def chooseFile(self):
+        # Qt Quick's fallback picker crashes when changing folders from its sidebar.
+        path, _ = QFileDialog.getOpenFileName(
+            None, "Open a document", "", "Documents (*.txt *.md *.markdown *.html *.htm *.xhtml *.pdf);;All files (*)"
+        )
+        return QUrl.fromLocalFile(path)
+
+    @Slot(QUrl)
+    @Slot(QUrl, str, str)
+    def openFile(self, url, title=None, notes=""):
+        if not url.isLocalFile():
+            self.sourceFinished.emit("Choose a local file.")
+            return
+        self._open_source(url.toLocalFile(), title, notes)
+
+    @Slot(str)
+    @Slot(str, str, str)
+    def openUrl(self, address, title=None, notes=""):
+        url = QUrl(address.strip(), QUrl.StrictMode)
+        if not url.isValid() or url.scheme() not in ("http", "https") or not url.host():
+            self.sourceFinished.emit("Enter a full address starting with https:// or http://.")
+            return
+        self._open_source(url.toString(QUrl.FullyEncoded), title, notes)
+
+    def _open_source(self, source, title, notes):
+        self._save_details = (title, notes) if title is not None else None
+        token = self._pending = object()
+
+        def load():
+            try:
+                passage = sources.load(source)
+                if not is_english(passage.text):
+                    raise ValueError("murmur only reads English for now.")
+            except (OSError, ValueError, LookupError, HTTPException) as error:
+                self._sourceLoaded.emit(token, None, str(error) or "Could not open this document.")
+            else:
+                self._sourceLoaded.emit(token, passage, "")
+
+        threading.Thread(target=load, daemon=True).start()
+
+    @Slot(object, object, str)
+    def _source_ready(self, token, passage, error):
+        if token is not self._pending:
+            return
+        self._pending = None
+        details, self._save_details = self._save_details, None
+        if passage is not None and details:
+            title, notes = details
+            if any(row["id"] == passage.key for row in self._saved):
+                error = "Already saved. Edit the existing reading in Library."
+            else:
+                try:
+                    entry = self._entry(passage.key) or Bookmark(passage, 0, False)
+                    self._store().save(entry, title, notes)
+                    self._refresh()
+                except (OSError, sqlite3.Error) as exc:
+                    error = str(exc)
+        elif passage is not None:
+            self.openPassage(passage)
+        self.sourceFinished.emit(error)
+
+    def openPassage(self, passage: Passage):
+        """A document opened again continues from its saved or recent place."""
+        if passage.key == self.currentKey:
+            self._cancel_reading_open()
+            if self._state == "error":
+                self.read(passage, self._place(self._position()), self._skimming)
+            elif self.engine.player.paused:
+                self.togglePause()
+            return
+        if any(row["id"] == passage.key for row in self._saved):
+            self.playSaved(passage.key)
+            return
+        for i, entry in enumerate(self._history):
+            if entry.passage.key == passage.key and not entry.finished:
+                self.read(passage, entry.position, entry.skim)
+                return
+        self.read(passage)
+
+    def _cancel_reading_open(self):
+        # a save for later doesn't touch playback, so only the dialog cancels it
+        if self._save_details is None:
+            self.cancelOpen()
+
+    @Slot()
+    def cancelOpen(self):
+        if self._pending is not None:
+            self._pending = None
+            self._save_details = None
+            self.sourceFinished.emit("Opening cancelled.")
+
+    def _remember(self, finished=False, interrupted=True):
+        if not self.active():
+            return
+        pos = 0 if finished else self._position()
+        if interrupted and not finished and self._state != "error" and self._sentences:
+            pos = self._sentences[max(0, bisect_right(self._sentences, pos) - 1)]
+        if not finished:
+            pos = self._place(pos)
+        self._history.insert(0, Bookmark(self._passage, pos, self._skimming, finished, interrupted))
+        del self._history[10:]
+        self._sync(self._history[0])
+
+    def read(self, passage: Passage | str, start: int = 0, skim: bool = False, returning: bool = False):
+        self._cancel_reading_open()
+        if isinstance(passage, str):
+            passage = Passage(passage)
+        self._history = [entry for entry in self._history if entry.passage.key != passage.key]
+        if self.active() and self._passage.key != passage.key:
+            self._remember(interrupted=not returning)
+        self._begin(passage, start, skim, stored=True)
+        self.checkpoint()
+        self.historyChanged.emit()
+
+    def _begin(self, passage: Passage, start: int = 0, skim: bool = False, preview: str | None = None,
+               stored: bool = False):
+        changed = passage != self._passage
+        if changed:
+            self._passage = passage
+            self._source = passage.narration()
+            self._skim = Skim(self._source)
+            self._astral = [i for i, ch in enumerate(passage.text) if ord(ch) > 0xffff]
+        self._skimming = bool(skim and self._skim and self._skim.skipped)
+        if stored and self._skimming:
+            spoken = self._skim.spoken(start)
+            if spoken is None:
+                spoken = self._skim.next_start(start)
+            start = self._skim.starts[-1] if spoken is None else spoken
+        self._play(start, preview, keep_pause=not changed)
+        if changed:
+            self.textChanged.emit()
+        self.skimChanged.emit()
+
+    def _play(self, start: int, preview: str | None = None, keep_pause=True):
+        paused = keep_pause and preview is None and self._reader_shown and self.engine.player.paused
+        self._paused_at = None
+        text = self._skim.text if self._skimming else self._source
         self._absorb()
         self._word = (-1, -1)
-        if not preview and self._resume:
-            self._resume = None
-            self.resumeChanged.emit()
         if text != self._text:
             self._sentences = [pos for pos, part in sentences(text, 0) if part.strip()]
             self._text = text
-            # Qt indexes UTF-16 units. Each non-BMP character takes two.
-            self._astral = [i for i, ch in enumerate(text) if ord(ch) > 0xffff]
-            self._marks, self._prefix, self._timeline_speed = [], [], None
-            self.textChanged.emit()
+            self._word_ends = array("I", (m.end() for m in re.finditer(r"\w+", text)))
+            self._marks, self._prefix, self._timeline_speed = [], np.empty(0), None
         self._rebase(start, self.settings["speed"])
         self.wordChanged.emit()
         self._preview = preview
@@ -106,32 +381,54 @@ class Backend(QObject):
         self._absorbed = job.id
         self._marks = [m for m in self._marks if m[1] < job.start]
         self._marks += [(self._offset + w.t0, w.c0) for w in list(job.words)]
-        self._prefix = self._prefix + list(job.envelope)
+        self._prefix = np.concatenate((self._prefix, job.envelope))
 
     def _rebase(self, start: int, speed: float):
         """Places a new job starting at `start` on the timeline, estimating any time never synthesized."""
         if self._timeline_speed and abs(self._timeline_speed - speed) > 1e-6:
             ratio = self._timeline_speed / speed
             self._marks = [(t * ratio, c) for t, c in self._marks]
-            if self._prefix:
+            if len(self._prefix):
                 n = max(1, round(len(self._prefix) * ratio))
                 self._prefix = np.interp(np.linspace(0, len(self._prefix) - 1, n),
-                                         np.arange(len(self._prefix)), self._prefix).round(3).tolist()
+                                         np.arange(len(self._prefix)), self._prefix).round(3)
         self._timeline_speed = speed
-        later = next((t for t, c in self._marks if c >= start), None)
+        exact = next((t for t, c in self._marks if c == start), None)
         before = [m for m in self._marks if m[1] < start]
-        if later is not None:
-            at = later
+        if exact is not None and start:
+            at = exact
         else:
             t0, c0 = before[-1] if before else (0.0, 0)
             at = t0 + len(re.findall(r"\w+", self._text[c0:start])) / (WORDS_PER_SECOND * speed)
         self._marks = before
         steps = round(at / ENVELOPE_STEP)
-        self._prefix = (self._prefix + [0.0] * steps)[:steps]
+        self._prefix = np.concatenate((self._prefix[:steps], np.zeros(max(0, steps - len(self._prefix)))))
         self._offset = steps * ENVELOPE_STEP
+
+    def _bucket(self) -> int:
+        job = self.engine.job
+        return max(1, -(-(len(self._prefix) + (len(job.envelope) if job else 0)) // ENVELOPE_BUCKETS))
+
+    def _envelope(self) -> list[float]:
+        """The loudness timeline in a bounded number of buckets, so drawing it costs the same for a book."""
+        job = self.engine.job
+        values = np.concatenate((self._prefix, job.envelope if job else []))
+        size = self._bucket()
+        return np.maximum.reduceat(values, np.arange(0, len(values), size)).tolist() if len(values) else []
+
+    def _levels(self) -> list[float]:
+        job = self.engine.job
+        live = job.envelope if job else []
+        first, split = int(self._elapsed / ENVELOPE_STEP) - 11, len(self._prefix)
+        return [float(self._prefix[i]) if 0 <= i < split else live[i - split] if 0 <= i - split < len(live) else 0.0
+                for i in range(first, first + 22)]
 
     def active(self) -> bool:
         return self.engine.job is not None and self._preview is None
+
+    def _place(self, pos: int) -> int:
+        """Stored positions index the full text, so they survive changes to how skimming works."""
+        return self._skim.original(pos) if self._skimming else pos
 
     def _position(self) -> int:
         i = self.engine.current_index()
@@ -144,23 +441,31 @@ class Backend(QObject):
             return
         index = max(0, bisect_right(self._sentences, self._position()) - 1) + step
         if index < len(self._sentences):
-            self.read(self._text, self._sentences[max(0, index)])
+            self._play(self._sentences[max(0, index)])
         else:
             self.stop()
 
-    def toggle(self, text: str, selection: bool = False) -> bool:
+    def toggle(self, passage: Passage | str, selection: bool = False) -> bool:
         """The shortcut: stop, switch, resume or retry. False when there's nothing to do."""
-        # most Linux apps keep the primary selection after you click away, so a repeat means nothing selected
+        if isinstance(passage, str):
+            passage = Passage(passage)
+        text = passage.text
+        # A stale Linux primary selection can stop playback. When idle, always honor the selected text.
         repeat = selection and text == self._last_selection
         if selection and text.strip():
             self._last_selection = text
-        empty = not text.strip() or repeat
-        if self.active() and (empty or (text == self._text and self._state != "error")):
+        empty = not text.strip()
+        if self.active() and (empty or repeat or (text == self._passage.text and self._state != "error")):
             self.stop()
-        elif self._resume and (empty or text == self._resume[0]):
+        elif empty and self.canResume:
             self.resume()
         elif text.strip():
-            self.read(text)
+            for i, item in enumerate(self._history):
+                if item.passage == passage:
+                    self.openReading(i)
+                    break
+            else:
+                self.openPassage(passage)
         else:
             return False
         return True
@@ -168,19 +473,53 @@ class Backend(QObject):
     @Slot()
     def retry(self):
         job = self.engine.job
-        self.read(self._text, job.start if job else 0)
+        self._play(job.start if job else 0)
+
+    def _previous(self) -> int:
+        if not self.active() and self._history and not self._history[0].finished:
+            return 0
+        for i, entry in enumerate(self._history):
+            if entry.interrupted and not entry.finished:
+                return i
+        return next((i for i, entry in enumerate(self._history) if not entry.finished), -1)
+
+    @Slot(result=bool)
+    def resume(self):
+        index = self._previous()
+        self.openReading(index)
+        return index >= 0
+
+    @Slot(int)
+    def openReading(self, index):
+        if 0 <= index < len(self._history):
+            entry = self._history[index]
+            self.read(entry.passage, entry.position, entry.skim, returning=True)
 
     @Slot()
-    def resume(self):
-        if self._resume:
-            self.read(*self._resume)
+    def clearHistory(self):
+        self._history.clear()
+        self._sync(self._entry(self.currentKey))
+        self.historyChanged.emit()
 
     @Slot()
     def stop(self):
-        if self.active() and self._state != "error":
-            self._resume = (self._text, self._position())
-            self.resumeChanged.emit()
+        self._cancel_reading_open()
+        self._remember(interrupted=False)
         self._finish()
+
+    @Slot()
+    def toggleSkim(self):
+        if not self.active() or not self.canSkim:
+            return
+        pos = self._position()
+        if self._skimming:
+            pos = self._skim.original(pos)
+        else:
+            spoken = self._skim.spoken(pos)
+            pos = spoken if spoken is not None else self._skim.next_start(pos)
+            if pos is None:
+                return
+        self._begin(self._passage, pos, not self._skimming)
 
     def _finish(self):
         self._absorb()
@@ -189,13 +528,21 @@ class Backend(QObject):
         self._preview = None
         self._set_state("idle")
         self._set_shown(False)
+        self.historyChanged.emit()
         self._arm_idle()
 
     @Slot()
     def togglePause(self):
-        if self.engine.job:
-            self.engine.player.paused = not self.engine.player.paused
-            self._tick()
+        if not self.engine.job:
+            return
+        player = self.engine.player
+        player.paused = not player.paused
+        if player.paused:
+            self._paused_at = time.monotonic()
+            self.checkpoint()
+        elif self._paused_at is not None and time.monotonic() - self._paused_at >= 30 and self.active():
+            self.sentence(0)
+        self._tick()
 
     def _qt_position(self, pos: int) -> int:
         return pos + bisect_left(self._astral, pos)
@@ -206,14 +553,18 @@ class Backend(QObject):
             if index >= pos:
                 break
             pos -= 1
-        self.jump(pos)
+        self.jump(pos, full=True)
 
-    def jump(self, pos: int):
+    def jump(self, pos: int, full: bool = False):
         """Restart at the word holding `pos`; also how a new speed applies mid-read."""
-        start = max(0, min(pos, len(self._text)))
-        while start > 0 and not self._text[start - 1].isspace():
+        text = self._source if full else self._text
+        start = max(0, min(pos, len(text)))
+        while start > 0 and not text[start - 1].isspace():
             start -= 1
-        self.read(self._text, start)
+        if full and self._skimming:
+            self._begin(self._passage, start)
+        else:
+            self._play(start)
 
     @Slot(float)
     def seek(self, fraction: float):
@@ -221,7 +572,7 @@ class Backend(QObject):
         if not job:
             return
         target = fraction * max(self._total, 0.01)
-        anchors = sorted(self._marks + [(self._offset, job.start)]
+        anchors = sorted(self._marks + [(0.0, 0), (self._offset, job.start)]
                          + [(self._offset + w.t0, w.c0) for w in list(job.words)]
                          + [(self._total, len(self._text))])
         i = max(1, min(len(anchors) - 1, bisect_left(anchors, (target, -1))))
@@ -238,7 +589,7 @@ class Backend(QObject):
         if self.active():
             # the reading itself switches voice instead
             return
-        self.read(PREVIEW.format(name=voice[3:].title()), preview=voice)
+        self._begin(Passage(PREVIEW.format(name=voice[3:].title())), preview=voice)
 
     def _tick(self):
         e = self.engine
@@ -266,12 +617,14 @@ class Backend(QObject):
             self._set_state("speaking" if job.words else "thinking")
         i = e.current_index(self.display["timing"] / 1000)
         word = (job.words[i].c0, job.words[i].c1) if i >= 0 else (-1, -1)
+        if self._skimming and i >= 0:
+            word = (self._skim.original(word[0]), self._skim.original(word[1]))
         if word != self._word and self._preview is None:
             self._word = word
             self.wordChanged.emit()
         pos = e.player.position()
-        rest = self._text[job.words[-1].c1:] if job.words else self._text[job.start:]
-        remaining = len(re.findall(r"\w+", rest))
+        synthesized = job.words[-1].c1 if job.words else job.start
+        remaining = len(self._word_ends) - bisect_right(self._word_ends, synthesized)
         estimate = job.duration if job.synth_done else job.duration + remaining / (WORDS_PER_SECOND * job.speed)
         self._elapsed, self._total = self._offset + pos, self._offset + max(estimate, pos)
         step = int(pos / 0.08)
@@ -281,6 +634,7 @@ class Backend(QObject):
             self._envelope_len = len(job.envelope)
             self.envelopeChanged.emit()
         if e.finished():
+            self._remember(finished=True)
             self._finish()
 
     def _set_state(self, state: str):
@@ -340,6 +694,48 @@ class Backend(QObject):
         paths.save_settings(self.settings)
         self.settingsChanged.emit()
 
+    @Slot(QQuickTextDocument, QColor, QColor, QColor)
+    def shadeSkim(self, document, normal, muted, accent):
+        cursor = QTextCursor(document.textDocument())
+        cursor.beginEditBlock()
+        fmt = QTextCharFormat()
+        fmt.setForeground(normal)
+        fmt.setFontWeight(400)
+        bold = QTextCharFormat()
+        if self.readerFont == "Bricolage Grotesque":
+            font = document.textDocument().defaultFont()
+            font.setVariableAxis(QFont.Tag("wght"), 700)
+            bold.setFont(font)
+        bold.setFontWeight(700)
+        fmt.setFontItalic(False)
+        fmt.setProperty(QTextFormat.FontPixelSize, self.readerSize)
+        cursor.select(QTextCursor.Document)
+        cursor.setCharFormat(fmt)
+        block = QTextBlockFormat()
+        block.setTopMargin(round(self.readerSize * 0.4) if self.article else 0)
+        cursor.mergeBlockFormat(block)
+        for start, end, style in self._passage.styles:
+            emphasis = QTextCharFormat()
+            if style == "italic":
+                emphasis.setFontItalic(True)
+            else:
+                emphasis.merge(bold)
+            if style in ("title", "heading"):
+                emphasis.setForeground(accent)
+                scale = 1.32 if style == "title" else 1.16
+                emphasis.setProperty(QTextFormat.FontPixelSize, round(self.readerSize * scale))
+            cursor.setPosition(self._qt_position(start))
+            cursor.setPosition(self._qt_position(end), QTextCursor.KeepAnchor)
+            cursor.mergeCharFormat(emphasis)
+        if self._skimming:
+            fmt = QTextCharFormat()
+            fmt.setForeground(muted)
+            for start, end in self._skim.skipped:
+                cursor.setPosition(self._qt_position(start))
+                cursor.setPosition(self._qt_position(end), QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(fmt)
+        cursor.endEditBlock()
+
     @Slot(QQuickTextDocument, int)
     def spaceLines(self, document, spacing):
         cursor = QTextCursor(document.textDocument())
@@ -347,6 +743,17 @@ class Backend(QObject):
         fmt = QTextBlockFormat()
         fmt.setLineHeight(spacing, QTextBlockFormat.ProportionalHeight.value)
         cursor.mergeBlockFormat(fmt)
+
+    @Slot(QQuickTextDocument, result=list)
+    def lineStarts(self, document):
+        block = document.textDocument().begin()
+        starts = []
+        while block.isValid():
+            layout = block.layout()
+            base = block.position()
+            starts.extend(base + layout.lineAt(i).textStart() for i in range(layout.lineCount()))
+            block = block.next()
+        return starts
 
     @Slot(str, int)
     def setDisplay(self, key: str, value: int):
@@ -420,9 +827,21 @@ class Backend(QObject):
 
     # properties
 
-    canResume = Property(bool, lambda s: s._resume is not None, notify=resumeChanged)
+    @Property(list, notify=historyChanged)
+    def history(self):
+        return [{"id": entry.passage.key, "source": entry.passage.source,
+                 "title": entry.passage.text[:100].replace("\n", " "), "finished": entry.finished,
+                 "skim": entry.skim, "position": entry.position,
+                 "size": len(entry.passage.text)} for entry in self._history]
+
+    canResume = Property(bool, lambda s: s._previous() >= 0, notify=historyChanged)
+    canSkim = Property(bool, lambda s: bool(s._skim and s._skim.skipped), notify=skimChanged)
+    skimming = Property(bool, lambda s: s._skimming, notify=skimChanged)
     display = Property("QVariantMap", lambda s: DISPLAY | s.settings.get("display", {}), notify=settingsChanged)
-    text = Property(str, lambda s: s._text, notify=textChanged)
+    text = Property(str, lambda s: s._passage.text, notify=textChanged)
+    article = Property(bool, lambda s: len(s.text) > 800 and (
+        s._passage.source.lower().endswith(".pdf") or any(
+            kind in ("title", "heading") for _, _, kind in s._passage.styles)), notify=textChanged)
     wordStart = Property(int, lambda s: s._qt_position(s._word[0]), notify=wordChanged)
     wordEnd = Property(int, lambda s: s._qt_position(s._word[1]), notify=wordChanged)
     state = Property(str, lambda s: s._state, notify=stateChanged)
@@ -433,8 +852,9 @@ class Backend(QObject):
     total = Property(float, lambda s: s._total, notify=progressChanged)
     level = Property(float, lambda s: s._level, notify=progressChanged)
     error = Property(str, lambda s: s._error, notify=stateChanged)
-    envelope = Property(list, lambda s: s._prefix + (s.engine.job.envelope if s.engine.job else []),
-                        notify=envelopeChanged)
+    envelope = Property(list, _envelope, notify=envelopeChanged)
+    envelopeStep = Property(float, lambda s: s._bucket() * ENVELOPE_STEP, notify=envelopeChanged)
+    levels = Property(list, _levels, notify=progressChanged)
     readerSize = Property(int, lambda s: s.settings.get("reader_size", 20), notify=settingsChanged)
     readerFont = Property(str, lambda s: s.settings.get("reader_font", "Literata"), notify=settingsChanged)
     highlight = Property(str, lambda s: s.settings.get("highlight", "phrase"), notify=settingsChanged)

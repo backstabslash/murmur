@@ -6,14 +6,16 @@ import shiboken6
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon
+from PySide6.QtGui import QFont, QFontDatabase, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
+from PySide6.QtWidgets import QApplication
 
 from . import paths
 from .backend import Backend
 from .engine import Engine
+from .text import Passage
 
 HERE = Path(__file__).parent
 
@@ -38,7 +40,9 @@ def main() -> int:
         os.environ["QT_QPA_PLATFORM"] = "xcb;wayland"
     # X11 window rules match the instance name, which would otherwise be "-c"
     os.environ.setdefault("RESOURCE_NAME", "murmur")
-    app = QGuiApplication(sys.argv)
+    if sys.platform == "linux" and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        os.environ.setdefault("QT_QPA_PLATFORMTHEME", "xdgdesktopportal")
+    app = QApplication(sys.argv)
     if sys.platform == "darwin":
         _hide_dock_icon()
     app.setApplicationName("murmur")
@@ -71,6 +75,7 @@ def main() -> int:
         QFontDatabase.addApplicationFont(str(font))
 
     backend = Backend(Engine())
+    app.aboutToQuit.connect(backend.checkpoint)
     qml = QQmlApplicationEngine()
     qml.rootContext().setContextProperty("backend", backend)
     qml.addImportPath(str(HERE / "qml"))
@@ -90,17 +95,26 @@ def main() -> int:
             conn.write(b"bad request\n")
         else:
             cmd, text = msg.get("cmd"), msg.get("text", "")
+            if cmd in ("toggle", "say", "open"):
+                passage = Passage(text, tuple(map(tuple, msg.get("styles", ()))), msg.get("source", ""))
             if cmd == "toggle":
-                if not backend.toggle(text, bool(msg.get("selection"))):
+                if not backend.toggle(passage, bool(msg.get("selection"))):
                     reply = b"empty\n"
             elif cmd == "say" and text.strip():
-                backend.read(text)
+                backend.openPassage(passage)
+            elif cmd == "open" and text.strip():
+                backend.openPassage(passage)
             elif cmd == "stop":
                 backend.stop()
             elif cmd == "pause":
                 backend.togglePause()
             elif cmd in ("back", "next"):
                 backend.sentence(-1 if cmd == "back" else 1)
+            elif cmd == "previous":
+                if not backend.resume():
+                    reply = b"empty\n"
+            elif cmd == "skim":
+                backend.toggleSkim()
             elif cmd == "settings":
                 backend.openSettings()
             elif cmd == "quit":

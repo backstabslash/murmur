@@ -15,6 +15,7 @@ dependencies = [
     "numpy",
     "sounddevice>=0.5",
     "pyside6-essentials>=6.8",
+    "pypdf>=7.4.0",
 ]
 
 [project.scripts]

@@ -11,9 +11,11 @@ import time
 from . import paths, text
 
 
-def send(cmd: str, body: str = "", spawn: bool = True, selection: bool = False) -> str | None:
+def send(cmd: str, body: str | text.Passage = "", spawn: bool = True, selection: bool = False) -> str | None:
     """The daemon's reply, or None when it isn't running and couldn't be started."""
-    msg = (json.dumps({"cmd": cmd, "text": body, "selection": selection}) + "\n").encode()
+    passage = body if isinstance(body, text.Passage) else text.Passage(body)
+    payload = {"cmd": cmd, "text": passage.text, "styles": passage.styles, "source": passage.source, "selection": selection}
+    msg = (json.dumps(payload) + "\n").encode()
     deadline = time.monotonic() + 20
     spawned = False
     while True:
@@ -105,20 +107,20 @@ def selection() -> str | None:
         return None
 
 
-def last_reply() -> str:
+def last_reply() -> text.Passage:
     try:
         return text.from_markdown(paths.LAST_REPLY.read_text())
     except OSError:
-        return "No agent reply yet."
+        return text.Passage("No agent reply yet.")
 
 
-def read(body: str, cmd: str = "toggle", selection: bool = False) -> int:
-    if not body.strip():
+def read(body: text.Passage, cmd: str = "toggle", selection: bool = False) -> int:
+    if not body.text.strip():
         # an empty selection still stops a reading or resumes the last one
         if selection and send("toggle", spawn=False, selection=True) in (None, "empty"):
             notify("Select some text first.")
         return 0
-    if not text.is_english(body):
+    if not text.is_english(body.text):
         notify("murmur only reads English for now.")
         return 1
     if send(cmd, body, selection=selection) is None:
@@ -128,9 +130,10 @@ def read(body: str, cmd: str = "toggle", selection: bool = False) -> int:
 
 
 def save_reply(reply: str):
-    if reply.strip():
-        paths.CACHE.mkdir(parents=True, exist_ok=True)
-        paths.LAST_REPLY.write_text(reply)
+    if not isinstance(reply, str) or not reply.strip():
+        return
+    paths.CACHE.mkdir(parents=True, exist_ok=True)
+    paths.LAST_REPLY.write_text(reply)
 
 
 def main():
@@ -140,10 +143,14 @@ def main():
     sub.add_parser("last", help="read the last Claude Code or Codex reply, or stop if already reading")
     say = sub.add_parser("say", help="read the given text, or stdin")
     say.add_argument("words", nargs="*")
+    document = sub.add_parser("open", help="read a text, Markdown, HTML or PDF file or web page")
+    document.add_argument("source", help="file path or HTTP(S) URL")
     sub.add_parser("stop")
     sub.add_parser("pause", help="pause or resume")
     sub.add_parser("back", help="go back a sentence")
     sub.add_parser("next", help="skip to the next sentence")
+    sub.add_parser("previous", help="return to the previous unfinished reading")
+    sub.add_parser("skim", help="switch between skimming and full reading")
     sub.add_parser("settings", help="open the settings window")
     sub.add_parser("quit", help="quit and free the memory; any read command starts murmur again")
     snap = sub.add_parser("snapshot", help="save murmur's visible windows as PNGs, for development")
@@ -186,6 +193,14 @@ def main():
         sys.exit(read(last_reply()))
     if args.cmd == "say":
         sys.exit(read(text.from_markdown(" ".join(args.words) or sys.stdin.read()), "say"))
+    if args.cmd == "open":
+        from http.client import HTTPException
+        from .sources import load
+        try:
+            passage = load(args.source)
+        except (OSError, ValueError, LookupError, HTTPException) as error:
+            sys.exit(f"murmur: {error}")
+        sys.exit(read(passage, "open"))
     if args.cmd == "keys":
         if sys.platform != "win32":
             print("murmur: keys is only for Windows. Bind shortcuts with murmur setup.", file=sys.stderr)
@@ -194,6 +209,13 @@ def main():
         sys.exit(listen())
     if args.cmd == "snapshot":
         send("snapshot", args.dir, spawn=False)
-    elif send(args.cmd, spawn=args.cmd == "settings") is None and args.cmd == "settings":
-        notify(f"murmur didn't start. See {paths.LOG}")
-        sys.exit(1)
+    else:
+        spawn = args.cmd in ("settings", "previous")
+        reply = send(args.cmd, spawn=spawn)
+        if reply is None and spawn:
+            notify(f"murmur didn't start. See {paths.LOG}")
+            sys.exit(1)
+        if args.cmd == "previous" and reply == "empty":
+            notify("There's no unfinished reading to return to.")
+        elif reply is None and args.cmd in ("pause", "back", "next", "skim"):
+            notify("murmur isn't reading anything.")

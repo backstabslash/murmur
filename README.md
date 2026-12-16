@@ -1,11 +1,52 @@
-<h1 align="center">murmur</h1>
-<p align="center"><b>Select a passage. Press Meta+Y. Read along or look away.</b></p>
+<p align="center"><b>Select a passage, paste a link or open a PDF. Read along or look away.</b></p>
 
-murmur reads text aloud on Linux, macOS and Windows. A small window stays above your work and highlights each phrase as you hear it. The narrator runs on your CPU, so your text stays on your machine.
+murmur reads aloud and highlights each phrase in a small window that stays above your work. Skim long articles, save them for later and pick up where you stopped. The voice runs on your CPU, so what you listen to stays on your machine, and once the voice is downloaded it works offline.
 
-https://github.com/user-attachments/assets/d5e87612-01b1-4195-b901-9e3f61f4894e
+https://github.com/user-attachments/assets/112227eb-c09b-43c9-967e-b5dbdcec542b
 
-Try larger text or OpenDyslexic, add space between words, and dim the lines above and below the one you're reading. With an [optional hook](#listen-to-an-agent-reply), you can listen to your agent's reply while you review the changes.
+[Install murmur](#install) on Linux, macOS or Windows, then pick something to read.
+
+- **Selected text.** Highlight a passage and press <kbd>Meta</kbd>+<kbd>Y</kbd>. Press it again to stop, or select something else to switch. On Windows, use <kbd>Win</kbd> for <kbd>Meta</kbd>. On Mac, use the shortcut you assigned in Services.
+- **An article, PDF or file.** Launch murmur and click **Open**, or press <kbd>Ctrl</kbd>+<kbd>O</kbd>. Paste a link or choose a file. Web pages, PDFs, Markdown and plain text all work. murmur reads the article itself and skips menus, cookie banners and code blocks. If a page needs a login or JavaScript, select the text in your browser instead.
+- **An agent reply.** [Connect Claude Code, Codex or another tool](#listen-to-an-agent-reply) to listen while you review the changes.
+
+## Follow along
+
+Lost your place? Double-click a word to start there, click the waveform to jump in time, or use the arrows to go back or forward a sentence. Press <kbd>Meta</kbd>+<kbd>Alt</kbd>+<kbd>Y</kbd> to pause or resume. After 30 seconds away, you'll hear the current sentence again.
+
+Short on time? **Skim** reads the first sentence of each paragraph and every fourth sentence after that. Skipped text stays visible, dimmed. Double-click anywhere in it to continue in full.
+
+To pick up where you stopped, click **Resume**. The clock arrow takes you back to an interrupted reading.
+
+## Save for later
+
+Choose **Open → Save for later** to add a link or file without starting playback. Give it a title, jot down a note, then click **Save**. Already listening? Right-click the reader and choose **Library → Save current reading**.
+
+- **Saved** keeps a local copy of the text, source, notes and your place. Click a title to continue offline. Choose **Edit** to rename it, change notes or remove it.
+- **Recent** shows your last ten readings. They disappear when murmur quits unless you turn on **Keep history after quitting**. Clearing history asks you to confirm and leaves saved readings intact.
+
+## Make it yours
+
+Right-click the reader to open settings.
+
+- **Reader** previews fonts, including OpenDyslexic, and lets you highlight a word, phrase or line.
+- **Display** adjusts spacing, colors, focus and window size. Long articles and PDFs widen the reader automatically. Choose **Long articles → Use window settings** to keep your usual size, or **Visible lines → Audio only** to hide the text.
+- **Voices** lets you hear each narrator and adjust the pace, pauses and volume as you listen.
+
+<details>
+<summary>Shortcuts and reading options</summary>
+
+On Mac, open a document with <kbd>Command</kbd>+<kbd>O</kbd>. Web pages load without your browser cookies. Web pages and text files can be up to 2 MiB.
+
+PDFs, from a link or this device, can be up to 64 MiB with about two million characters of text. murmur drops running headers and page numbers and joins sentences split across pages. Scanned pages need OCR first. Unusual layouts, such as text boxes between columns, may read out of order.
+
+The library is stored unencrypted in `~/.local/share/murmur/library.sqlite3` by default. Saved links include the full address, including any query parameters. By default, murmur quits after 10 idle minutes.
+
+You can assign keys for **Previous sentence**, **Next sentence**, **Previous reading** and **Toggle skim**. On KDE, run `murmur setup` again after upgrading. It registers the new actions and keeps the reader in its corner when a long article widens it.
+
+If the highlight feels out of sync, shift it up to 150 ms earlier or later in **Display**.
+
+</details>
 
 ## Install
 
@@ -64,23 +105,13 @@ uv tool install git+https://github.com/backstabslash/murmur
 murmur setup
 ```
 
-Setup adds murmur to the Start menu and starts a small shortcut listener each time you sign in. Press <kbd>Win</kbd>+<kbd>Y</kbd> to read the selection. murmur copies it, then puts back what you had copied. In a terminal, where that copy would interrupt the running program, it reads what you last copied instead. Run `murmur quit` before you upgrade, since Windows can't replace files the reader has open.
+Setup adds murmur to the Start menu and starts a small shortcut listener each time you sign in. To read a selection, murmur copies it, then restores your clipboard. In a terminal, where that copy would interrupt the running program, it reads what you last copied instead. Run `murmur quit` before you upgrade, since Windows can't replace files the reader has open.
 
 </details>
 
 If your shell can't find `murmur`, run `uv tool update-shell` and open a new terminal. To update, run `uv tool upgrade murmur`.
 
-Select a paragraph in your browser and press <kbd>Meta</kbd>+<kbd>Y</kbd>, or the key you chose on a Mac. Wherever this README says <kbd>Meta</kbd>, Windows uses <kbd>Win</kbd>. The first read downloads the [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice model, about 310 MB. After that, the same voice works offline.
-
-## Follow along
-
-Press the shortcut again to stop, or select something else and press it to switch. <kbd>Meta</kbd>+<kbd>Alt</kbd>+<kbd>Y</kbd> pauses and resumes. If you lose your place, double-click a word to start there, click the waveform to seek, or use the controls to repeat a sentence. To step through sentences from the keyboard, give **Previous sentence** and **Next sentence** keys in settings, or bind `murmur back` and `murmur next` yourself.
-
-To pick up where you stopped, press <kbd>Meta</kbd>+<kbd>Y</kbd> again with nothing new selected, or open **murmur** from the app launcher. It remembers your place until you start another reading or the app quits. By default it stays ready for 10 minutes after reading and uses about 700 MB of memory while loaded.
-
-- **Reader** previews the typeface, size and highlighting without playing audio. Follow a word, a phrase or a whole line. At faster speeds, phrases cover more words.
-- **Display** adjusts the page color, spacing, focus, window size and motion. Shift the highlight up to 150 ms earlier or later, or choose Audio only to hide the text.
-- **Voices** lets you hear each narrator before choosing one. Adjust the pace, pauses and volume as you listen.
+The first reading downloads the [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice model, about 310 MB. While loaded, murmur uses about 700 MB of memory.
 
 ## Listen to an agent reply
 
@@ -139,12 +170,18 @@ If the tool sends JSON, extract the reply text first. To start playback immediat
 
 ## Read from the terminal
 
+Opening a saved or recent document continues where you stopped.
+
 ```sh
+murmur open "meeting notes.txt"
+murmur open "https://example.org/article"
 murmur say "The first ferry leaves at seven."
 murmur say < README.md
 murmur pause
 murmur back
 murmur next
+murmur skim
+murmur previous
 murmur stop
 ```
 

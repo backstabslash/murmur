@@ -41,11 +41,9 @@ Item {
                 radius: 7
                 color: Theme.haze
                 border.color: Theme.rimHover
-                Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 2; radius: 1; color: Qt.rgba(0, 0, 0, 0.35) }
                 Text {
                     id: key
                     anchors.centerIn: parent
-                    anchors.verticalCenterOffset: -1
                     text: modelData
                     color: Theme.paper
                     font.family: Theme.sans
