@@ -5,6 +5,7 @@ Item {
     id: library
     signal addRequested()
     signal editRequested(var item)
+    signal syncRequested()
     readonly property bool saved: section.current === 0
     readonly property bool collection: saved && filter.current === 3
     function duration(seconds) {
@@ -91,17 +92,58 @@ Item {
         Timer { id: disarm; interval: 4000; onTriggered: headerAction.confirming = false }
         Connections { target: library; function onSavedChanged() { headerAction.confirming = false } }
     }
-    Text {
-        y: 52
+    Item {
+        id: status
+        y: 41
         width: parent.width
-        textFormat: Text.PlainText
-        text: backend.libraryError || (library.saved ? "Available offline on this device."
-            : backend.keepHistory ? "The last ten readings are stored on this device." : "Recent readings disappear when murmur quits.")
-        font.family: Theme.sans
-        font.variableAxes: Theme.labelAxes
-        font.pixelSize: 14
-        color: backend.libraryError ? Theme.ember : Theme.muted
-        elide: Text.ElideRight
+        height: 40
+        readonly property bool syncOn: library.saved && backend.syncConfig.bucket !== ""
+        property real now: Date.now() / 1000
+        Timer {
+            interval: 20000
+            running: library.visible && status.syncOn
+            repeat: true
+            triggeredOnStart: true
+            onTriggered: status.now = Date.now() / 1000
+        }
+        Connections { target: backend; function onSyncChanged() { status.now = Date.now() / 1000 } }
+        SyncMark {
+            id: mark
+            // the cloud's outline lines up with the lamp outline of the pills above and below
+            x: 2
+            visible: status.syncOn && !backend.libraryError
+            anchors.verticalCenter: parent.verticalCenter
+        }
+        Text {
+            anchors.left: mark.visible ? mark.right : parent.left
+            anchors.leftMargin: mark.visible ? 8 : 0
+            anchors.right: syncButton.visible ? syncButton.left : parent.right
+            anchors.rightMargin: syncButton.visible ? 12 : 0
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: backend.libraryError
+                || (!library.saved ? (backend.keepHistory ? "The last ten readings are stored on this device."
+                                                          : "Recent readings disappear when murmur quits.")
+                : !status.syncOn ? "Available offline on this device."
+                : backend.syncing ? "Syncing with " + backend.syncConfig.bucket + "…"
+                : backend.syncError ? "Couldn't sync. Open Cloud sync to see why."
+                : backend.syncedAt ? "Synced " + Theme.ago(backend.syncedAt, status.now) + ", and available offline."
+                : "Available offline, and syncs through " + backend.syncConfig.bucket + ".")
+            font.family: Theme.sans
+            font.variableAxes: Theme.labelAxes
+            font.pixelSize: 14
+            color: backend.libraryError || (status.syncOn && backend.syncError && !backend.syncing) ? Theme.ember : Theme.muted
+            elide: Text.ElideRight
+        }
+        ActionButton {
+            id: syncButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            visible: library.saved
+            text: "Cloud sync"
+            glyph: status.syncOn ? "" : "cloud"
+            onClicked: library.syncRequested()
+        }
     }
     ActionButton {
         y: 80
@@ -369,6 +411,7 @@ Item {
                         id: action
                         anchors.verticalCenter: parent.verticalCenter
                         text: {
+                            if (backend.syncWaiting === row.modelData.id) return "Checking for a newer place…"
                             if (row.done && !row.engaged) return row.badge + row.finishDate
                             const mode = row.place.skim ? " skim" : ""
                             if (row.current) return (backend.state === "paused" ? "Resume" : "Current") + mode

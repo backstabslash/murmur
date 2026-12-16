@@ -18,6 +18,12 @@ dependencies = [
     "pypdf>=7.4.0",
 ]
 
+[project.optional-dependencies]
+sync = ["boto3>=1.36"]
+
+[dependency-groups]
+dev = ["boto3>=1.36"]
+
 [project.scripts]
 murmur = "murmur.cli:main"
 

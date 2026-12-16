@@ -258,10 +258,19 @@ def library(backend, window):
         passage = Passage(text, source=source)
         backend._store().save(Bookmark(passage, round(len(text) * read), False), title, "")
     backend._refresh()
+    # shows the synced status without a bucket; the timer would otherwise try a real one
+    backend.settings["sync"] = {"bucket": "harbor-notes"}
+    backend._sync_timer.stop()
+    backend._synced_at = time.time()
+    backend.settingsChanged.emit()
+    backend.syncChanged.emit()
     tab(window, "Library")
     shot = shots(window, QRect(40, 212, 1296, 880))
-    audio, spoken = narrate(backend, "Bookmark it, and pick up where you left off.")
-    return audio, card(frame("LIBRARY", "Bookmark it.\nResume anytime."), shot, shot), spoken
+    del backend.settings["sync"]
+    backend._sync_timer.stop()
+    backend.settingsChanged.emit()
+    audio, spoken = narrate(backend, "Bookmark it, and pick up where you left off, on any of your computers.")
+    return audio, card(frame("LIBRARY", "Bookmark it.\nResume anywhere."), shot, shot), spoken
 
 
 def scenes(backend, reader, window, directory):

@@ -16,3 +16,5 @@ Waveform 1.0 Waveform.qml
 ActionButton 1.0 ActionButton.qml
 OpenDocument 1.0 OpenDocument.qml
 Library 1.0 Library.qml
+CloudSync 1.0 CloudSync.qml
+SyncMark 1.0 SyncMark.qml

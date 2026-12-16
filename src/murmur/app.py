@@ -76,6 +76,9 @@ def main() -> int:
 
     backend = Backend(Engine())
     app.aboutToQuit.connect(backend.checkpoint)
+    # refuse new commands while the last sync uploads, so the CLI starts a fresh daemon instead of waiting on this one
+    app.aboutToQuit.connect(server.close)
+    app.aboutToQuit.connect(backend.sync_before_quit)
     qml = QQmlApplicationEngine()
     qml.rootContext().setContextProperty("backend", backend)
     qml.addImportPath(str(HERE / "qml"))

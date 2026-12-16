@@ -1,8 +1,8 @@
 <p align="center"><b>Select a passage, paste a link or open a PDF. Read along or look away.</b></p>
 
-murmur reads aloud and highlights each phrase in a small window that stays above your work. Skim long articles, save them for later and pick up where you stopped. The voice runs on your CPU, so what you listen to stays on your machine, and once the voice is downloaded it works offline.
+murmur reads aloud and highlights each phrase in a small window that stays above your work. Skim long articles, save them for later and pick up where you stopped, even on another computer. The voice runs on your CPU, so what you listen to stays on your machine, and once the voice is downloaded it works offline.
 
-https://github.com/user-attachments/assets/112227eb-c09b-43c9-967e-b5dbdcec542b
+https://github.com/user-attachments/assets/3c21f215-0d6a-42ae-af59-f6235df87a56
 
 [Install murmur](#install) on Linux, macOS or Windows, then pick something to read.
 
@@ -22,9 +22,23 @@ To pick up where you stopped, click **Resume**. The clock arrow takes you back t
 
 Choose **Open → Save for later** to add a link or file without starting playback. Give it a title, jot down a note, then click **Save**. Already listening? Right-click the reader and choose **Library → Save current reading**.
 
-- **Saved** keeps a local copy of the text, source, notes and your place. Click a title to continue offline. Choose **Edit** to rename it, change notes or remove it.
+- **Saved** keeps a local copy of the text, source, notes and your place. Click a title to continue offline. Choose **Edit** to rename it, change notes or remove it. To keep them the same on every computer, turn on **Cloud sync** (see below).
 - **Saved → Finished** groups readings by completion date. A gold check marks a full finish. Skims have an outlined seal until you finish in full. Replays add listening time and keep the original finish date. The weekly count starts on Monday.
 - **Recent** shows your last ten readings. They disappear when murmur quits unless you turn on **Keep history after quitting**. Clearing history asks you to confirm and leaves saved readings intact.
+
+<details>
+<summary>Sync saved readings between computers</summary>
+
+murmur can keep saved readings, notes and your place the same on every computer through an S3 bucket you own. Amazon S3, Cloudflare R2, Backblaze B2 and MinIO all work. Recent history stays on each computer.
+
+1. Install murmur with the sync extra: `uv tool install --force 'murmur[sync] @ git+https://github.com/backstabslash/murmur'`.
+2. Create a bucket. Turn on versioning to recover a removed reading, and give murmur a key that can list the bucket and get, put and delete objects in it.
+3. Add the key as an AWS profile in `~/.aws/credentials`, with its region in `~/.aws/config`.
+4. In **Settings → Library**, click **Cloud sync**, enter the bucket and profile, then click **Save and sync**. R2, B2 and MinIO also need their endpoint URL.
+
+murmur syncs when it starts, when you open settings, after you save, finish or remove a reading, and when you pause or stop. Playing a saved reading checks for a newer place first. The Library shows when it last synced, and **Cloud sync** shows what went wrong if it couldn't. Changes from different computers are combined, so a title changed on one and a place moved on the other both stay. If both changed the same thing, the later change wins. Texts are stored gzipped, so a few hundred articles take a few megabytes. Requests usually cost well under a cent a month.
+
+</details>
 
 ## Make it yours
 

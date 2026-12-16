@@ -5,6 +5,11 @@ import time
 from .reading import Bookmark
 from .text import Passage
 
+# what cloud sync carries for each saved reading besides its text, in groups that change together
+GROUPS = (("title",), ("notes",), ("added",),
+          ("position", "skim", "finished", "completed", "skimmed", "listened", "first_skipped"))
+STATE = tuple(field for group in GROUPS for field in group)
+
 
 class Library:
     def __init__(self, path):
@@ -41,13 +46,38 @@ class Library:
                 self.db.execute("ALTER TABLE readings ADD COLUMN first_skipped INTEGER")
             if "is_pdf" not in columns:
                 self.db.execute("ALTER TABLE readings ADD COLUMN is_pdf INTEGER")
+            if "updated" not in columns:
+                self.db.execute("ALTER TABLE readings ADD COLUMN updated REAL")
+            # Cloud sync keeps the newer side of each saved reading. A write that sets updated itself is a sync.
+            # An edit always lands after the stamp it replaces, even one pulled from a computer whose clock runs ahead.
+            self.db.execute("DROP TRIGGER IF EXISTS touched")
+            self.db.execute("""
+                CREATE TRIGGER touched AFTER UPDATE ON readings
+                WHEN NEW.title IS NOT NULL AND NEW.updated IS OLD.updated AND (
+                    NEW.title IS NOT OLD.title OR NEW.notes IS NOT OLD.notes OR NEW.position IS NOT OLD.position
+                    OR NEW.skim IS NOT OLD.skim OR NEW.finished IS NOT OLD.finished
+                    OR NEW.completed IS NOT OLD.completed OR NEW.skimmed IS NOT OLD.skimmed
+                    OR NEW.listened IS NOT OLD.listened OR NEW.first_skipped IS NOT OLD.first_skipped)
+                BEGIN
+                    UPDATE readings SET updated = MAX((julianday('now') - 2440587.5) * 86400,
+                                                      COALESCE(OLD.updated, OLD.added, 0) + 0.001) WHERE id = NEW.id;
+                END
+            """)
+            self.db.execute("CREATE TABLE IF NOT EXISTS removed (id TEXT PRIMARY KEY, updated REAL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS synced (id TEXT PRIMARY KEY, etag TEXT, updated REAL, base TEXT)")
+            if "base" not in {row["name"] for row in self.db.execute("PRAGMA table_info(synced)")}:
+                self.db.execute("ALTER TABLE synced ADD COLUMN base TEXT")
 
-    def _put(self, entry):
+    def _put(self, entry, keep_saved=False):
         p = entry.passage
-        if not self.db.execute("SELECT 1 FROM readings WHERE id=?", (p.key,)).fetchone():
+        row = self.db.execute("SELECT title FROM readings WHERE id=?", (p.key,)).fetchone()
+        if not row:
             self.db.execute("""
                 INSERT INTO readings (id, source, body, styles, size) VALUES (?, ?, ?, ?, ?)
             """, (p.key, p.source, p.text, json.dumps(p.styles), len(p.text)))
+        elif keep_saved and row["title"] is not None:
+            # a saved reading's progress may have been synced from another computer since this entry was made
+            return
         self._progress(entry)
 
     def _progress(self, entry):
@@ -66,13 +96,26 @@ class Library:
 
     def save(self, entry, title, notes):
         title = title.strip() or entry.passage.text[:120].splitlines()[0]
+        key = entry.passage.key
         with self.db:
-            self._put(entry)
+            saved = self.db.execute("SELECT 1 FROM readings WHERE id=? AND title IS NOT NULL", (key,)).fetchone()
+            self._put(entry, keep_saved=True)
             self.db.execute("UPDATE readings SET title=?, notes=?, added=CASE WHEN title IS NULL THEN ? ELSE added END WHERE id=?",
-                            (title, notes.strip(), int(time.time()), entry.passage.key))
+                            (title, notes.strip(), int(time.time()), key))
+            self.db.execute("DELETE FROM removed WHERE id=?", (key,))
+            if not saved:
+                # a removal synced from a computer whose clock runs ahead can carry a stamp later than now
+                self.db.execute("""
+                    UPDATE readings SET updated = (SELECT updated FROM synced WHERE id=:id) + 0.001
+                    WHERE id=:id AND updated <= (SELECT updated FROM synced WHERE id=:id)
+                """, {"id": key})
 
     def remove(self, key):
         with self.db:
+            self.db.execute("""
+                INSERT OR REPLACE INTO removed SELECT id, MAX(?, COALESCE(updated, added, 0) + 0.001)
+                FROM readings WHERE id=? AND title IS NOT NULL
+            """, (time.time(), key))
             self.db.execute("UPDATE readings SET title=NULL, notes=NULL, added=NULL WHERE id=?", (key,))
             self._clean()
 
@@ -86,7 +129,7 @@ class Library:
             if previous != [entry.passage.key for entry in recent]:
                 self.db.execute("UPDATE readings SET recent=NULL WHERE recent IS NOT NULL")
                 for rank, entry in enumerate(recent):
-                    self._put(entry)
+                    self._put(entry, keep_saved=True)
                     self.db.execute("UPDATE readings SET recent=? WHERE id=?", (rank, entry.passage.key))
                 self._clean()
             if current:
@@ -111,3 +154,68 @@ class Library:
     def recent(self):
         rows = self.db.execute("SELECT id FROM readings WHERE recent IS NOT NULL ORDER BY recent")
         return [self.get(row["id"]) for row in rows]
+
+    # cloud sync
+
+    def seen(self):
+        """Each synced reading's ETag and its state at that sync, which merges compare both sides with."""
+        return {row["id"]: (row["etag"], json.loads(row["base"]) if row["base"] else None)
+                for row in self.db.execute("SELECT id, etag, base FROM synced")}
+
+    def state(self, key):
+        row = self.db.execute(f"""
+            SELECT COALESCE(updated, added, 0) AS updated, {", ".join(STATE)} FROM readings WHERE id=? AND title IS NOT NULL
+        """, (key,)).fetchone()
+        if row:
+            return dict(row)
+        row = self.db.execute("SELECT updated FROM removed WHERE id=?", (key,)).fetchone()
+        return {"updated": row["updated"], "deleted": True} if row else None
+
+    def has(self, key):
+        return self.db.execute("SELECT 1 FROM readings WHERE id=?", (key,)).fetchone() is not None
+
+    def outgoing(self):
+        """Saved readings and removals that changed since they were last synced."""
+        rows = self.db.execute(f"""
+            SELECT r.id, COALESCE(r.updated, r.added, 0) AS updated, {", ".join("r." + c for c in STATE)}
+            FROM readings r LEFT JOIN synced s USING (id)
+            WHERE r.title IS NOT NULL AND (s.updated IS NULL OR COALESCE(r.updated, r.added, 0) > s.updated)
+        """)
+        changed = [dict(row) for row in rows]
+        rows = self.db.execute("""
+            SELECT d.id, d.updated FROM removed d LEFT JOIN synced s USING (id)
+            WHERE s.updated IS NULL OR d.updated > s.updated
+        """)
+        return changed + [{"id": row["id"], "updated": row["updated"], "deleted": True} for row in rows]
+
+    def body(self, key):
+        row = self.db.execute("SELECT source, body, styles, is_pdf FROM readings WHERE id=?", (key,)).fetchone()
+        if row is None:
+            return None
+        return {"source": row["source"], "text": row["body"], "styles": json.loads(row["styles"]), "is_pdf": row["is_pdf"]}
+
+    def merge(self, key, state, passage=None):
+        with self.db:
+            if passage is not None:
+                self.db.execute("""
+                    INSERT OR IGNORE INTO readings (id, source, body, styles, size, is_pdf) VALUES (?, ?, ?, ?, ?, ?)
+                """, (key, passage.source, passage.text, json.dumps(passage.styles), len(passage.text), passage.is_pdf))
+            if state.get("deleted"):
+                self.db.execute("INSERT OR REPLACE INTO removed VALUES (?, ?)", (key, state["updated"]))
+                self.db.execute("UPDATE readings SET title=NULL, notes=NULL, added=NULL, updated=? WHERE id=?",
+                                (state["updated"], key))
+                self._clean()
+            else:
+                self.db.execute("DELETE FROM removed WHERE id=?", (key,))
+                self.db.execute(f"UPDATE readings SET {', '.join(c + '=?' for c in STATE)}, updated=? WHERE id=?",
+                                (*(state.get(c) for c in STATE), state["updated"], key))
+
+    def mark(self, key, etag, state):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO synced (id, etag, updated, base) VALUES (?, ?, ?, ?)",
+                            (key, etag, state["updated"], json.dumps(state)))
+
+    def forget(self, keys):
+        """Readings gone from the bucket upload again as if never synced."""
+        with self.db:
+            self.db.executemany("DELETE FROM synced WHERE id=?", ((key,) for key in keys))

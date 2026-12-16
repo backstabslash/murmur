@@ -25,14 +25,16 @@ Window {
 
     onClosing: {
         document.close()
+        cloud.close()
         backend.setSettingsOpen(false)
     }
     OpenDocument {
         id: document
         onSaved: { tabs.current = 3; library.showSaved() }
     }
-    Shortcut { sequences: [StandardKey.Open]; enabled: !document.visible; onActivated: document.start(false, null) }
-    Shortcut { sequence: "Esc"; enabled: !document.visible; onActivated: page.close() }
+    CloudSync { id: cloud }
+    Shortcut { sequences: [StandardKey.Open]; enabled: !document.visible && !cloud.visible; onActivated: document.start(false, null) }
+    Shortcut { sequence: "Esc"; enabled: !document.visible && !cloud.visible; onActivated: page.close() }
     onActiveFocusItemChanged: {
         const item = activeFocusItem
         if (!item) return
@@ -154,6 +156,7 @@ Window {
         visible: tabs.current === 3
         onAddRequested: document.start(true, null)
         onEditRequested: item => document.start(true, item)
+        onSyncRequested: cloud.start()
     }
 
     // voices

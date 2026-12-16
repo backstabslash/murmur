@@ -340,6 +340,7 @@ class LibraryTests(unittest.TestCase):
     def test_failed_migration_rolls_back_schema(self):
         store = self.backend._store()
         store.save(Bookmark(Passage("Old."), 0, False, finished=True), "Old", "")
+        store.db.execute("DROP TRIGGER touched")
         store.db.execute("ALTER TABLE readings DROP COLUMN completed")
         store.db.execute("""
             CREATE TRIGGER interrupt BEFORE UPDATE ON readings
@@ -355,6 +356,7 @@ class LibraryTests(unittest.TestCase):
         store = self.backend._store()
         doc = Passage("An old skim.")
         store.save(Bookmark(doc, 0, True, finished=True), "Doc", "")
+        store.db.execute("DROP TRIGGER touched")
         store.db.execute("ALTER TABLE readings DROP COLUMN skimmed")
         place = self.start().places[doc.key]
         self.assertEqual(place["completed"], 0)
@@ -378,6 +380,7 @@ class LibraryTests(unittest.TestCase):
         store.save(Bookmark(Passage("Old."), 0, False, True), "Old", "")
         skim = Passage("Short. Longer.")
         store.save(Bookmark(skim, 0, True, True), "Skim", "")
+        store.db.execute("DROP TRIGGER touched")
         store.db.execute("ALTER TABLE readings DROP COLUMN listened")
         store.db.execute("ALTER TABLE readings DROP COLUMN skimmed")
         store.db.execute("ALTER TABLE readings DROP COLUMN added")

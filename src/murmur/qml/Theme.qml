@@ -45,6 +45,13 @@ QtObject {
     readonly property int medium: motion ? 240 : 0
     readonly property int slow: motion ? 420 : 0
 
+    function ago(stamp, now) {
+        const minutes = Math.floor((now - stamp) / 60)
+        if (minutes < 1) return "just now"
+        if (minutes < 60) return minutes + " min ago"
+        return "at " + Qt.formatTime(new Date(stamp * 1000), "hh:mm")
+    }
+
     function clock(seconds) {
         const s = Math.max(0, Math.round(seconds))
         return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")

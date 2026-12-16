@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeySequence, QTextBlo
 from PySide6.QtQuick import QQuickTextDocument
 from PySide6.QtWidgets import QFileDialog
 
-from . import paths, shortcuts, sources
+from . import paths, shortcuts, sources, sync
 from .engine import ENVELOPE_STEP, VOICES, Engine, sentences
 from .library import Library
 from .reading import Bookmark, Skim
@@ -28,6 +28,7 @@ DISPLAY = {
     "theme": 0, "focus": 0, "spacing": 0, "width": 600, "lines": 5,
     "timing": 0, "motion": 1, "controls": 0, "articles": 1,
 }
+SYNC = {"bucket": "", "folder": "murmur", "profile": "", "endpoint": ""}
 PREVIEW = "Hi, I'm {name}. This is how I sound when I read to you."
 
 
@@ -56,6 +57,8 @@ class Backend(QObject):
     shortcutsChanged = Signal()
     settingsRequested = Signal()
     readerShownChanged = Signal()
+    syncChanged = Signal()
+    _synced = Signal(str)
 
     def __init__(self, engine: Engine):
         super().__init__()
@@ -115,6 +118,14 @@ class Backend(QObject):
         self._arm_idle()
         self._autosave = QTimer(self, interval=10000, timeout=self.checkpoint)
         self._autosave.start()
+        self._syncing = self._sync_again = False
+        self._sync_error = ""
+        self._synced_at = 0.0
+        self._synced.connect(self._sync_done)
+        self._sync_timer = QTimer(self, singleShot=True, interval=2000, timeout=self.syncNow)
+        self._waiting = None
+        self._wait = QTimer(self, singleShot=True, interval=2000, timeout=self._play_waiting)
+        self._sync_soon()
 
     # library
 
@@ -131,6 +142,14 @@ class Backend(QObject):
         if self._library is None:
             self._library = Library(paths.LIBRARY)
         return self._library
+
+    def _saved_entry(self, key):
+        """A saved reading as stored, with any progress synced from another computer since this session's entry."""
+        try:
+            state = self._library and self._library.state(key)
+            return self._library.get(key) if state and not state.get("deleted") else None
+        except (sqlite3.Error, ValueError):
+            return None
 
     @staticmethod
     def _split(rows):
@@ -184,6 +203,7 @@ class Backend(QObject):
             self._refresh()
         except (OSError, sqlite3.Error, ValueError) as error:
             return str(error)
+        self._sync_soon()
         return ""
 
     @Slot(str, result=str)
@@ -194,6 +214,7 @@ class Backend(QObject):
             self._refresh()
         except (OSError, sqlite3.Error) as error:
             return str(error)
+        self._sync_soon()
         return ""
 
     @Slot(str)
@@ -212,19 +233,45 @@ class Backend(QObject):
         self._history = [replace(e, position=0, finished=True, completed=now, skimmed=False, first_skipped=None)
                          if e.passage.key == key else e for e in self._history]
         self.historyChanged.emit()
+        self._sync_soon()
 
     @Slot(str)
     def playSaved(self, key):
+        if key == self.currentKey:
+            if self.engine.player.paused:
+                self.togglePause()
+            return
+        self._after_sync(key, lambda: self._play_saved(key))
+
+    def _play_saved(self, key):
         try:
-            if key == self.currentKey:
-                if self.engine.player.paused:
-                    self.togglePause()
-                return
             entry = self._store().get(key)
             self.read(entry.passage, entry.position, entry.skim)
         except (OSError, sqlite3.Error, ValueError) as error:
             self._library_error = str(error)
             self.libraryChanged.emit()
+
+    def _after_sync(self, key, play):
+        """Another computer may have moved this saved reading on, so pull first, waiting two seconds at most."""
+        if key not in self._places or not self.syncConfig["bucket"]:
+            play()
+            return
+        self._waiting = (key, play)
+        self._wait.start()
+        self.syncNow()
+        self.syncChanged.emit()
+
+    def _play_waiting(self):
+        waiting = self._waiting
+        self._cancel_wait()
+        if waiting:
+            waiting[1]()
+
+    def _cancel_wait(self):
+        self._wait.stop()
+        if self._waiting:
+            self._waiting = None
+            self.syncChanged.emit()
 
     @Slot(bool)
     def setKeepHistory(self, enabled):
@@ -319,6 +366,7 @@ class Backend(QObject):
                     entry = self._entry(passage.key) or Bookmark(passage, 0, False)
                     self._store().save(entry, title, notes)
                     self._refresh()
+                    self._sync_soon()
                 except (OSError, sqlite3.Error) as exc:
                     error = str(exc)
         elif passage is not None:
@@ -334,8 +382,12 @@ class Backend(QObject):
             elif self.engine.player.paused:
                 self.togglePause()
             return
-        if place := self._places.get(passage.key):
-            self.read(passage, place["position"], bool(place["skim"]))
+        if passage.key in self._places:
+
+            def play():
+                place = self._places.get(passage.key, {})
+                self.read(passage, place.get("position", 0), bool(place.get("skim")))
+            self._after_sync(passage.key, play)
             return
         for i, entry in enumerate(self._history):
             if entry.passage.key == passage.key and not entry.finished:
@@ -376,9 +428,12 @@ class Backend(QObject):
 
     def read(self, passage: Passage | str, start: int = 0, skim: bool = False, returning: bool = False):
         self._cancel_reading_open()
+        self._cancel_wait()
         if isinstance(passage, str):
             passage = Passage(passage)
         previous = self._entry(passage.key)
+        if passage.key != self.currentKey:
+            previous = self._saved_entry(passage.key) or previous
         self._history = [entry for entry in self._history if entry.passage.key != passage.key]
         if self.active() and self._passage.key != passage.key:
             self._remember(interrupted=not returning)
@@ -570,7 +625,12 @@ class Backend(QObject):
     def openReading(self, index):
         if 0 <= index < len(self._history):
             entry = self._history[index]
-            self.read(entry.passage, entry.position, entry.skim, returning=True)
+
+            def play():
+                place = self._places.get(entry.passage.key)
+                position, skim = (place["position"], bool(place["skim"])) if place else (entry.position, entry.skim)
+                self.read(entry.passage, position, skim, returning=True)
+            self._after_sync(entry.passage.key, play)
 
     @Slot()
     def clearHistory(self):
@@ -588,6 +648,7 @@ class Backend(QObject):
     @Slot()
     def stop(self):
         self._cancel_reading_open()
+        self._cancel_wait()
         self._remember(interrupted=False)
         self._finish()
 
@@ -614,6 +675,8 @@ class Backend(QObject):
         self._begin(self._passage, pos, not self._skimming)
 
     def _finish(self):
+        if self._current is not None:
+            self._sync_soon()
         self._absorb()
         self.engine.stop()
         self._current = None
@@ -633,6 +696,7 @@ class Backend(QObject):
         if player.paused:
             self._paused_at = time.monotonic()
             self.checkpoint()
+            self._sync_soon()
         elif self._paused_at is not None and time.monotonic() - self._paused_at >= 30 and self.active():
             self.sentence(0)
         self._tick()
@@ -766,6 +830,7 @@ class Backend(QObject):
         self.settingsOpen = open_
         if open_:
             threading.Thread(target=self._load_sigils, daemon=True).start()
+            self._sync_soon()
         self._arm_idle()
 
     def _load_sigils(self):
@@ -783,6 +848,92 @@ class Backend(QObject):
     @Slot()
     def quit(self):
         QGuiApplication.quit()
+
+    # cloud sync
+
+    syncConfig = Property("QVariantMap", lambda s: SYNC | s.settings.get("sync", {}), notify=settingsChanged)
+    syncing = Property(bool, lambda s: s._syncing, notify=syncChanged)
+    syncError = Property(str, lambda s: s._sync_error, notify=syncChanged)
+    syncedAt = Property(float, lambda s: s._synced_at, notify=syncChanged)
+    syncWaiting = Property(str, lambda s: s._waiting[0] if s._waiting else "", notify=syncChanged)
+
+    def _sync_soon(self):
+        if self.settings.get("sync", {}).get("bucket"):
+            self._sync_timer.start()
+
+    @Slot(str, str, str, str)
+    def setSync(self, bucket, folder, profile, endpoint):
+        config = {"bucket": bucket.strip(), "folder": folder.strip(), "profile": profile.strip(),
+                  "endpoint": endpoint.strip()}
+        if config == self.syncConfig:
+            return
+        self._save(sync=config)
+        self._sync_error = ""
+        self._synced_at = 0.0
+        self.syncChanged.emit()
+        self._sync_soon()
+
+    @Slot()
+    def syncNow(self):
+        config = self.syncConfig
+        if not config["bucket"]:
+            return
+        if self._syncing:
+            self._sync_again = True
+            return
+        self._sync_timer.stop()
+        self._syncing = True
+        self.syncChanged.emit()
+        threading.Thread(target=lambda: self._synced.emit(self._sync_with(config)), daemon=True).start()
+
+    @staticmethod
+    def _sync_with(config, attempts=3) -> str:
+        try:
+            library = Library(paths.LIBRARY)
+            try:
+                sync.run(library, sync.Bucket(**config, attempts=attempts))
+            finally:
+                library.db.close()
+        except sync.SyncError as error:
+            return str(error)
+        # anything escaping the thread would leave sync stuck as busy until restart
+        except Exception as error:
+            return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        return ""
+
+    @Slot(str)
+    def _sync_done(self, error):
+        self._syncing = False
+        self._sync_error = error
+        if not error:
+            self._synced_at = time.time()
+        try:
+            self._store()
+            if self.keepHistory:
+                # the stored list has the playing reading first, which the in-memory one leaves out until it stops
+                self._history = [e for e in self._library.recent() if e.passage.key != self.currentKey]
+            else:
+                self._history = [replace(s, passage=e.passage) if (s := self._saved_entry(e.passage.key)) else e
+                                 for e in self._history]
+            self.historyChanged.emit()
+            self._refresh()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self._library_error = str(exc)
+            self.libraryChanged.emit()
+        self.syncChanged.emit()
+        self._play_waiting()
+        if self._sync_again:
+            self._sync_again = False
+            self.syncNow()
+
+    def sync_before_quit(self):
+        """One quick upload, so a reading paused just before quitting still reaches the other computers."""
+        config = self.syncConfig
+        try:
+            if config["bucket"] and self._library and self._library.outgoing():
+                sync.push(self._library, sync.Bucket(**config, attempts=1))
+        except Exception as error:
+            print(f"cloud sync failed: {error}", file=sys.stderr)
 
     # settings
 
