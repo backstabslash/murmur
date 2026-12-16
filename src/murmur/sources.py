@@ -385,7 +385,7 @@ def _pdf(file, source: str) -> Passage:
         raise ValueError("No readable text in this PDF. Scanned pages need OCR first.")
     # a year or section number must be spoken, so only bullets are silent in PDFs
     styles = tuple(s for s in passage.styles if s[2] != "marker" or not passage.text[s[0]:s[1]].lstrip()[:1].isdigit())
-    return Passage(passage.text, styles, source)
+    return Passage(passage.text, styles, source, is_pdf=True)
 
 
 def _decode(data: bytes, charset: str | None, html: bool) -> str:
@@ -474,4 +474,4 @@ def load(source: str) -> Passage:
         passage = from_markdown(content) if markdown else from_plain(content)
     if not passage.text.strip():
         raise ValueError("No readable text found.")
-    return Passage(passage.text, passage.styles, source)
+    return Passage(passage.text, passage.styles, source, is_pdf=False)

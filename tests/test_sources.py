@@ -125,6 +125,23 @@ class SourceTests(unittest.TestCase):
                   '<p aria-hidden="true">Duplicate</p><p>Story.</p></article>')
         self.assertEqual(page.passage().text, "News\nStory.")
 
+    def test_pdf_download_keeps_bibliography_out_of_speech(self):
+        data = BytesIO()
+        pdf("Paper").write(data)
+        blocks = ["An introduction to the subject. " * 8, "## References", "Doe, J. A study, 2025.",
+                  "## Supplementary results, 2026", "Read these results."]
+        for url in ("https://example.org/paper.pdf?download=1", "https://example.org/download"):
+            stream = response(data.getvalue(), "application/pdf")
+            with self.subTest(url=url), patch("urllib.request.urlopen", return_value=stream), \
+                    patch.object(sources, "_pdf_blocks", return_value=blocks):
+                passage = sources.load(url)
+                self.assertEqual(passage.source, url)
+                self.assertNotIn("Doe", passage.narration())
+                self.assertTrue(passage.narration().endswith("Supplementary results, 2026\nRead these results."))
+                with patch("murmur.cli._exchange") as exchange:
+                    cli.send("open", passage)
+                self.assertTrue(json.loads(exchange.call_args.args[0])["is_pdf"])
+
     def test_local_pdf(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "notes.pdf"

@@ -23,6 +23,7 @@ To pick up where you stopped, click **Resume**. The clock arrow takes you back t
 Choose **Open → Save for later** to add a link or file without starting playback. Give it a title, jot down a note, then click **Save**. Already listening? Right-click the reader and choose **Library → Save current reading**.
 
 - **Saved** keeps a local copy of the text, source, notes and your place. Click a title to continue offline. Choose **Edit** to rename it, change notes or remove it.
+- **Saved → Finished** groups readings by completion date. A gold check marks a full finish. Skims have an outlined seal until you finish in full. Replays add listening time and keep the original finish date. The weekly count starts on Monday.
 - **Recent** shows your last ten readings. They disappear when murmur quits unless you turn on **Keep history after quitting**. Clearing history asks you to confirm and leaves saved readings intact.
 
 ## Make it yours

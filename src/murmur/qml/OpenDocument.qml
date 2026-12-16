@@ -133,6 +133,7 @@ Popup {
             height: 92
             visible: dialog.saving && !dialog.removing
             clip: true
+            Component.onCompleted: contentItem.boundsBehavior = Flickable.StopAtBounds
             TextArea {
                 id: notes
                 padding: 12

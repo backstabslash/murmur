@@ -124,6 +124,272 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(self.start().history)
         self.assertEqual(self.start().saved[0]["title"], "Plan")
 
+    def test_replaying_keeps_a_reading_finished(self):
+        b = self.backend
+        doc = Passage("First. Second. Third.", source="/docs/a.md")
+        b.read(doc)
+        b.saveReading(doc.key, "Doc", "")
+        self.assertIsNotNone(b.places[doc.key]["added"])
+        self.assertIsNone(b.places[doc.key]["completed"])
+        b.engine.job.synth_done = True
+        b._tick()
+        finished = b.places[doc.key]["completed"]
+        self.assertGreater(finished, 0)
+        b.playSaved(doc.key)
+        b.jump(7)
+        b.stop()
+        restored = self.start()
+        self.assertFalse(restored.places[doc.key]["finished"])
+        self.assertEqual(restored.places[doc.key]["completed"], finished)
+
+    def test_skim_credit_upgrades_only_on_full_finish_and_survives_replays(self):
+        b = self.backend
+        doc = Passage("First. Second. Third. Last.")
+        b.read(doc, skim=True)
+        b.saveReading(doc.key, "Article", "")
+
+        def finish(when):
+            with patch("murmur.backend.time.time", return_value=when):
+                b.engine.job.synth_done = True
+                b._tick()
+
+        finish(100)
+        b = self.start()
+        b.playSaved(doc.key)
+        b.toggleSkim()
+        b.stop()
+        self.assertTrue(b.history[0]["skimmed"])
+        self.assertEqual(b.places[doc.key]["completed"], 100)
+        b.playSaved(doc.key)
+        finish(200)
+        b.playSaved(doc.key)
+        b.toggleSkim()
+        finish(300)
+        b = self.start()
+        self.assertFalse(b.places[doc.key]["skimmed"])
+        self.assertEqual(b.places[doc.key]["completed"], 200)
+
+    def test_skipped_sentences_stay_skipped_after_switching_to_full_and_resuming(self):
+        doc = Passage("One. Two. Three. Four. Five.")
+        b = self.backend
+        b.read(doc, skim=True)
+        b.jump(b._text.index("Five"))
+        b.toggleSkim()
+        b.saveReading(doc.key, "Doc", "")
+        b.stop()
+        b = self.start()
+        b.playSaved(doc.key)
+        self.assertFalse(b.skimming)
+        self.assertEqual(b.engine.job.start, doc.text.index("Five"))
+        b.engine.job.synth_done = True
+        b._tick()
+        self.assertTrue(b.places[doc.key]["skimmed"])
+        b.playSaved(doc.key)
+        b.engine.job.synth_done = True
+        b._tick()
+        self.assertFalse(b.places[doc.key]["skimmed"])
+
+    def test_resuming_skim_preserves_the_part_already_read_in_full(self):
+        doc = Passage("One. Two. Three. Four. Five. Six. Seven. Eight. Nine.")
+        b = self.backend
+        b.read(doc)
+        b.jump(doc.text.index("Five"))
+        b.toggleSkim()
+        b.jump(b._text.index("Nine"))
+        b.saveReading(doc.key, "Doc", "")
+        b.stop()
+        b = self.start()
+        b.playSaved(doc.key)
+        b.jumpToPosition(doc.text.index("Six"))
+        b.engine.job.synth_done = True
+        b._tick()
+        self.assertFalse(b.places[doc.key]["skimmed"])
+
+    def test_returning_to_first_skipped_sentence_allows_full_finish(self):
+        b = self.backend
+        doc = Passage("One. Two. Three. Four. Five.")
+        b.read(doc, skim=True)
+        b.jump(b._text.index("Five"))
+        b.jumpToPosition(doc.text.index("Two"))
+        b.engine.job.synth_done = True
+        b._tick()
+        self.assertTrue(b.history[0]["completed"])
+        self.assertFalse(b.history[0]["skimmed"])
+
+    def test_clearing_during_replay_only_keeps_new_audio_for_unsaved_readings(self):
+        b = self.backend
+        b.setKeepHistory(True)
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                doc = Passage(f"First. Saved {saved}.")
+                b.read(doc)
+                if saved:
+                    b.saveReading(doc.key, "Doc", "")
+                with patch.object(b.engine.player, "position", return_value=60):
+                    b.engine.job.synth_done = True
+                    b._tick()
+                b.openReading(0)
+                with patch.object(b.engine.player, "position", return_value=10):
+                    b.clearHistory()
+                    b.saveReading(doc.key, "Doc", "")
+                place = self.start().places[doc.key]
+                self.assertEqual(place["listened"], 70 if saved else 0)
+                self.assertEqual(place["completed"] is not None, saved)
+                with patch.object(b.engine.player, "position", return_value=13):
+                    b.jump(7)
+                with patch.object(b.engine.player, "position", return_value=2):
+                    b.stop()
+                self.assertEqual(b.places[doc.key]["listened"], 75 if saved else 5)
+
+    def test_clear_history_forgets_unsaved_finishes(self):
+        b = self.backend
+        for saved in (False, True):
+            doc = Passage(f"Saved {saved}.")
+            b.read(doc)
+            if saved:
+                b.saveReading(doc.key, "Article", "")
+            b.engine.job.synth_done = True
+            b._tick()
+            b.clearHistory()
+            b.read(doc)
+            b.stop()
+            self.assertEqual(b.history[0]["completed"] is not None, saved)
+
+    def test_listening_time_counts_audio_once_across_seeks_and_replays(self):
+        b = self.backend
+        doc = Passage("First. Second. Third.")
+        b.read(doc)
+        b.saveReading(doc.key, "Doc", "")
+        with patch.object(b.engine.player, "position", return_value=12):
+            b.checkpoint()
+            b.checkpoint()
+            b.jump(7)
+        with patch.object(b.engine.player, "position", return_value=4):
+            b.engine.job.synth_done = True
+            b._tick()
+        b = self.start()
+        self.assertEqual(b.places[doc.key]["listened"], 16)
+        b.playSaved(doc.key)
+        with patch.object(b.engine.player, "position", return_value=3):
+            b.stop()
+        self.assertEqual(b.places[doc.key]["listened"], 19)
+
+    def test_estimated_time_survives_replay_separately_from_playback(self):
+        b = self.backend
+        doc = Passage("An older reading.")
+        store = b._store()
+        store.save(Bookmark(doc, 0, False, finished=True, completed=100), "Doc", "")
+        with store.db:
+            store.db.execute("UPDATE readings SET estimated_seconds=480 WHERE id=?", (doc.key,))
+        b = self.start()
+        b.playSaved(doc.key)
+        with patch.object(b.engine.player, "position", return_value=15):
+            b.stop()
+        place = self.start().places[doc.key]
+        self.assertEqual((place["estimated_seconds"], place["listened"]), (480, 15))
+
+    def test_skim_remaining_excludes_skipped_text_after_restart(self):
+        b = self.backend
+        doc = Passage("First. Second. Third. Fourth. Fifth. Last.")
+        b.read(doc, skim=True)
+        b.saveReading(doc.key, "Doc", "")
+        self.assertEqual(b.places[doc.key]["left"], len("First.\nFifth."))
+        b.jump(b._text.index("Fifth"))
+        b.stop()
+        self.assertEqual(b.history[0]["left"], len("Fifth."))
+        self.assertEqual(self.start().places[doc.key]["left"], len("Fifth."))
+
+    def test_newest_uses_save_date_even_for_older_history_entries(self):
+        b = self.backend
+        b.setKeepHistory(True)
+        first = Passage("First.")
+        b.read(first)
+        b.read("Second.")
+        with patch("murmur.library.time.time", return_value=100):
+            b.saveReading(b.currentKey, "Second", "")
+        b.saveReading(first.key, "First", "")
+        self.assertEqual([r["title"] for r in b.saved], ["First", "Second"])
+
+    def test_marking_a_reading_finished(self):
+        b = self.backend
+        doc = Passage("First. Second. Third.", source="/docs/a.md")
+        b.read(doc)
+        b.jump(7)
+        b.saveReading(doc.key, "Doc", "")
+        b.stop()
+        b.markFinished(doc.key)
+        self.assertTrue(b.history[0]["finished"])
+        place = self.start().places[doc.key]
+        self.assertTrue(place["finished"] and place["completed"] and not place["position"])
+
+    def test_reopening_legacy_download_remembers_pdf_for_offline_playback(self):
+        body = "An introduction. Another sentence about the subject.\nReferences\nDoe, J. A study, 2025."
+        url = "https://example.org/download"
+        doc = Passage(body, source=url)
+        store = self.backend._store()
+        store.save(Bookmark(doc, 17, False), "Paper", "")
+        b = self.start()
+        b.openPassage(Passage(body, source=url, is_pdf=True))
+        self.assertEqual(b.engine.job.start, 17)
+        self.assertNotIn("Doe", b.engine.job.text)
+        b.stop()
+        restored = self.start()
+        restored.playSaved(doc.key)
+        self.assertNotIn("Doe", restored.engine.job.text)
+
+    def test_failed_migration_rolls_back_schema(self):
+        store = self.backend._store()
+        store.save(Bookmark(Passage("Old."), 0, False, finished=True), "Old", "")
+        store.db.execute("ALTER TABLE readings DROP COLUMN completed")
+        store.db.execute("""
+            CREATE TRIGGER interrupt BEFORE UPDATE ON readings
+            BEGIN SELECT RAISE(ABORT, 'interrupted migration'); END
+        """)
+        self.assertIn("interrupted migration", self.start().libraryError)
+        columns = {r["name"] for r in store.db.execute("PRAGMA table_info(readings)")}
+        self.assertNotIn("completed", columns)
+        store.db.execute("DROP TRIGGER interrupt")
+        self.assertEqual(self.start().places[Passage("Old.").key]["completed"], 0)
+
+    def test_recover_interrupted_completion_migration(self):
+        store = self.backend._store()
+        doc = Passage("An old skim.")
+        store.save(Bookmark(doc, 0, True, finished=True), "Doc", "")
+        store.db.execute("ALTER TABLE readings DROP COLUMN skimmed")
+        place = self.start().places[doc.key]
+        self.assertEqual(place["completed"], 0)
+        self.assertTrue(place["skimmed"])
+
+    def test_skim_after_final_gap_still_counts_as_full(self):
+        b = self.backend
+        doc = Passage("One. Two. Three. Four. Five.")
+        b.read(doc)
+        b.jump(doc.text.index("Five"))
+        b.toggleSkim()
+        b.saveReading(doc.key, "Doc", "")
+        b.engine.job.synth_done = True
+        b._tick()
+        place = self.start().places[doc.key]
+        self.assertTrue(place["completed"])
+        self.assertFalse(place["skimmed"])
+
+    def test_older_library_gains_dates(self):
+        store = self.backend._store()
+        store.save(Bookmark(Passage("Old."), 0, False, True), "Old", "")
+        skim = Passage("Short. Longer.")
+        store.save(Bookmark(skim, 0, True, True), "Skim", "")
+        store.db.execute("ALTER TABLE readings DROP COLUMN listened")
+        store.db.execute("ALTER TABLE readings DROP COLUMN skimmed")
+        store.db.execute("ALTER TABLE readings DROP COLUMN added")
+        store.db.execute("ALTER TABLE readings DROP COLUMN completed")
+        restored = self.start()
+        self.assertTrue(restored.places[skim.key]["skimmed"])
+        self.assertEqual(restored.places[skim.key]["listened"], 0)
+        key = Passage("Old.").key
+        self.assertEqual(restored.saveReading(key, "Old", "A note added later"), "")
+        place = restored.places[key]
+        self.assertEqual((place["added"], place["completed"]), (None, 0))
+
     def test_save_failure_keeps_playback(self):
         b = self.backend
         b.read("Playing.")

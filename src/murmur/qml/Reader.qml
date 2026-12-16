@@ -18,6 +18,12 @@ Window {
     readonly property bool shown: backend.readerShown
     readonly property string st: backend.state
     // the voice name and speed make way for download progress and errors
+    readonly property string eta: {
+        const left = backend.total - backend.elapsed
+        const minutes = Math.round(left / 60)
+        return left <= 0 ? "" : minutes < 1 ? "<1 min left" : minutes < 60 ? "~" + minutes + " min left"
+            : "~" + Math.floor(minutes / 60) + " h " + minutes % 60 + " min left"
+    }
     readonly property bool busy: st === "downloading" || st === "loading" || st === "error"
     // Wayland compositors place windows themselves, KDE's from the rule and script setup writes
     property bool pinned: false
@@ -110,14 +116,6 @@ Window {
             wordStart: backend.wordStart
             wordEnd: backend.wordEnd
             onJump: (pos) => backend.jumpToPosition(pos)
-            HoverHandler { id: textHover }
-            Tip {
-                visible: textHover.hovered
-                delay: 2000
-                timeout: 5000
-                width: Math.min(implicitWidth, viewport.width - 40)
-                text: "Double-click a word to read from there. Drag to move, right-click for settings."
-            }
         }
 
         Rectangle {
@@ -222,7 +220,8 @@ Window {
                         downloading: "Downloading voice " + Math.round(backend.download * 100) + "%",
                         loading: "Loading voice",
                         thinking: "Preparing audio",
-                        paused: "Paused",
+                        speaking: reader.eta,
+                        paused: reader.eta ? "Paused, " + reader.eta : "Paused",
                         error: backend.error
                     })[reader.st] || ""
                     color: reader.st === "error" ? Theme.deckLitEnd : Theme.deckSoft

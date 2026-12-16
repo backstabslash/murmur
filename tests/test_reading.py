@@ -129,6 +129,49 @@ class ReadingTests(unittest.TestCase):
         b.toggleSkim()
         self.assertEqual(self.engine.job.start, b.text.index("Three"))
 
+    def test_total_time_follows_the_measured_pace(self):
+        b = self.reader
+        b.read("word " * 400)
+        job = self.engine.job
+        job.words = [Word(199, 200, 995, 999)]
+        job.duration = 200
+        b._tick()
+        self.assertAlmostEqual(b.total, 400, delta=50)
+        b.jump(1000)
+        self.assertAlmostEqual(b._offset, 200, delta=45)
+
+    def test_pdf_references_stop_before_later_content(self):
+        body = "An introduction to the subject. " * 8 + "\nReferences\nDoe, J. A study, 2025.\n"
+        for title in ("Chapter 2", "Supplementary Material", "3. Results", "More findings."):
+            with self.subTest(title=title):
+                tail = title + "\nThese results should be read."
+                paper = text.Passage(body + tail, source="paper.pdf")
+                self.assertNotIn("Doe", paper.narration())
+                self.assertTrue(paper.narration().endswith(tail))
+        prose = body.split("Doe")[0] + "References are names for objects."
+        self.assertEqual(text.Passage(prose, source="manual.pdf").narration(), prose)
+
+    def test_pdf_bibliography_is_not_narrated(self):
+        body = "A long introduction to the topic.\n" * 20
+        refs = "References\nJane Doe, John Roe. A paper, 2024.\nAda Poe. Another one, 2025.\n"
+        tail = "A Glossary of Terms\nAPI is an interface."
+        paper = text.Passage(body + refs + tail, source="/docs/paper.PDF")
+        spoken = paper.narration()
+        self.assertEqual(len(spoken), len(paper.text))
+        self.assertNotIn("Jane", spoken)
+        self.assertTrue(spoken.startswith(body) and spoken.endswith(tail))
+        note = text.Passage(paper.text, source="/docs/notes.md")
+        self.assertEqual(note.narration(), note.text)
+
+    def test_double_click_in_bibliography_keeps_reading(self):
+        b = self.reader
+        body = "A long introduction to the topic.\n" * 20
+        b.read(text.Passage(body + "References\nJane Doe. A paper, 2024.\n", source="paper.pdf"))
+        b.jumpToPosition(b.text.index("Jane") + 2)
+        self.assertEqual(self.engine.job.start, 0)
+        b.jumpToPosition(b.text.index("introduction") + 2)
+        self.assertEqual(self.engine.job.start, b.text.index("introduction"))
+
     def test_stopped_reading_and_preview(self):
         b = self.reader
         b.read("First")

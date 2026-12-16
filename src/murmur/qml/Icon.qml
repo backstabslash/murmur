@@ -17,6 +17,7 @@ Shape {
         joinStyle: ShapePath.RoundJoin
         PathSvg {
             path: ({
+                headphones: "M3 15v-5a7 7 0 0 1 14 0v5 M2 11q0-1 1-1h2q1 0 1 1v5q0 1-1 1H3q-1 0-1-1Z M14 11q0-1 1-1h2q1 0 1 1v5q0 1-1 1h-2q-1 0-1-1Z",
                 bookmark: "M5 3.5Q5 2.5 6 2.5H14Q15 2.5 15 3.5V17L10 13.5L5 17Z",
                 folder: "M2 6V5q0-1.5 1.5-1.5H8L10 6h6.5Q18 6 18 7.5v7q0 1.5-1.5 1.5h-13Q2 16 2 14.5Z M2 8.5h16",
                 link: "M8 12l4-4 M7 8l-2 2a4 4 0 0 0 5.6 5.6l2-2 M13 12l2-2a4 4 0 0 0-5.6-5.6l-2 2",
@@ -31,6 +32,7 @@ Shape {
                 tune: "M4 6 h7 M15 6 h1 M13 4 v4 M4 14 h2 M10 14 h6 M8 12 v4",
                 close: "M5.5 5.5 L14.5 14.5 M14.5 5.5 L5.5 14.5",
                 check: "M4 5q0-1.5 1.5-1.5h9Q16 3.5 16 5v10q0 1.5-1.5 1.5h-9Q4 16.5 4 15Z M7 10l2.2 2.2L13.2 8",
+                tick: "M5 10.5l3.4 3.4L15 7.3",
                 uncheck: "M4 5q0-1.5 1.5-1.5h9Q16 3.5 16 5v10q0 1.5-1.5 1.5h-9Q4 16.5 4 15Z"
             })[icon.name] || ""
         }

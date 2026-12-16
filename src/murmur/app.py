@@ -96,7 +96,8 @@ def main() -> int:
         else:
             cmd, text = msg.get("cmd"), msg.get("text", "")
             if cmd in ("toggle", "say", "open"):
-                passage = Passage(text, tuple(map(tuple, msg.get("styles", ()))), msg.get("source", ""))
+                passage = Passage(text, tuple(map(tuple, msg.get("styles", ()))), msg.get("source", ""),
+                                  msg.get("is_pdf"))
             if cmd == "toggle":
                 if not backend.toggle(passage, bool(msg.get("selection"))):
                     reply = b"empty\n"

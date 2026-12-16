@@ -1,5 +1,6 @@
 from array import array
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 from http.client import HTTPException
 import re
 import sqlite3
@@ -20,9 +21,9 @@ from .reading import Bookmark, Skim
 from .text import Passage, is_english
 
 ACCENTS = {"a": "American", "b": "British"}
-WORDS_PER_SECOND = 2.7
+LETTERS_PER_SECOND = 11
 ENVELOPE_BUCKETS = 2048
-PLACE = ("position", "skim", "finished", "size")
+PLACE = ("position", "skim", "finished", "size", "added", "completed", "skimmed", "listened", "estimated_seconds", "first_skipped")
 DISPLAY = {
     "theme": 0, "focus": 0, "spacing": 0, "width": 600, "lines": 5,
     "timing": 0, "motion": 1, "controls": 0, "articles": 1,
@@ -67,6 +68,9 @@ class Backend(QObject):
         self._library = None
         self._saved = []
         self._places = {}
+        self._current: Bookmark | None = None
+        self._listening_start = 0.0
+        self._remaining = {}
         self._last_checkpoint = None
         self._library_error = ""
         self._save_details = None
@@ -86,7 +90,7 @@ class Backend(QObject):
         self._last_selection = ""
         self._error = ""
         self._sentences = []
-        self._word_ends = array("I")
+        self._letter_ends = array("I")
         self._text = ""
         self._astral = []
         self._word = (-1, -1)
@@ -99,6 +103,8 @@ class Backend(QObject):
         self._prefix = np.empty(0)
         self._offset = 0.0
         self._timeline_speed: float | None = None
+        # seconds per letter at 1x, learned from this text as it's synthesized
+        self._pace = 1 / LETTERS_PER_SECOND
         self._absorbed = 0
         self._elapsed = self._total = 0.0
         self._level = 0.0
@@ -114,7 +120,8 @@ class Backend(QObject):
 
     saved = Property(list, lambda s: s._saved, notify=libraryChanged)
     # kept apart from saved so autosaving a place doesn't rebuild the list and lose its scroll and focus
-    places = Property("QVariantMap", lambda s: s._places, notify=placesChanged)
+    places = Property("QVariantMap", lambda s: {
+        k: p | {"left": s._left(k, p["position"], p["skim"])} for k, p in s._places.items()}, notify=placesChanged)
     libraryError = Property(str, lambda s: s._library_error, notify=libraryChanged)
     keepHistory = Property(bool, lambda s: s.settings.get("keep_history", False), notify=settingsChanged)
     currentKey = Property(str, lambda s: s._passage.key if s.active() else "", notify=historyChanged)
@@ -130,19 +137,39 @@ class Backend(QObject):
         return ([{k: v for k, v in row.items() if k not in PLACE} for row in rows],
                 {row["id"]: {k: row[k] for k in PLACE} for row in rows})
 
+    def _left(self, key, position, skim):
+        cached = self._remaining.get(key)
+        if cached and cached[:2] == (position, skim):
+            return cached[2]
+        entry = self._entry(key) or self._library.get(key)
+        passage = entry.passage
+        if skim:
+            short = self._skim if passage == self._passage else Skim(passage.narration())
+            left = len(short.text) - short.resume(position) if short.starts else 0
+        else:
+            start, end = passage.unspoken or (0, 0)
+            left = len(passage.text) - position - max(0, end - max(start, position))
+        self._remaining[key] = (position, skim, left)
+        return left
+
     def _refresh(self):
         saved, places = self._split(self._library.saved())
-        if self._saved != saved or self._library_error:
-            self._saved = saved
-            self._library_error = ""
+        changed = self._saved != saved or bool(self._library_error)
+        moved = self._places != places
+        self._saved, self._places = saved, places
+        self._library_error = ""
+        if changed:
             self.libraryChanged.emit()
-        if self._places != places:
-            self._places = places
+        if moved:
             self.placesChanged.emit()
+
+    def _listened(self):
+        return self._current.listened + max(0.0, self.engine.player.position() - self._listening_start)
 
     def _entry(self, key):
         if key == self.currentKey and key:
-            return Bookmark(self._passage, self._place(self._position()), self._skimming, interrupted=False)
+            return replace(self._current, position=self._place(self._position()), skim=self._skimming,
+                           listened=self._listened())
         return next((e for e in self._history if e.passage.key == key), None)
 
     @Slot(str, str, str, result=str)
@@ -163,10 +190,28 @@ class Backend(QObject):
     def removeSaved(self, key):
         try:
             self._store().remove(key)
+            self._remaining.pop(key, None)
             self._refresh()
         except (OSError, sqlite3.Error) as error:
             return str(error)
         return ""
+
+    @Slot(str)
+    def markFinished(self, key):
+        if key == self.currentKey:
+            return
+        now = int(time.time())
+        try:
+            if self._library:
+                self._library.finish(key, now)
+                self._refresh()
+        except (OSError, sqlite3.Error) as error:
+            self._library_error = str(error)
+            self.libraryChanged.emit()
+            return
+        self._history = [replace(e, position=0, finished=True, completed=now, skimmed=False, first_skipped=None)
+                         if e.passage.key == key else e for e in self._history]
+        self.historyChanged.emit()
 
     @Slot(str)
     def playSaved(self, key):
@@ -289,8 +334,8 @@ class Backend(QObject):
             elif self.engine.player.paused:
                 self.togglePause()
             return
-        if any(row["id"] == passage.key for row in self._saved):
-            self.playSaved(passage.key)
+        if place := self._places.get(passage.key):
+            self.read(passage, place["position"], bool(place["skim"]))
             return
         for i, entry in enumerate(self._history):
             if entry.passage.key == passage.key and not entry.finished:
@@ -318,17 +363,31 @@ class Backend(QObject):
             pos = self._sentences[max(0, bisect_right(self._sentences, pos) - 1)]
         if not finished:
             pos = self._place(pos)
-        self._history.insert(0, Bookmark(self._passage, pos, self._skimming, finished, interrupted))
-        del self._history[10:]
+        entry = self._entry(self.currentKey)
+        if finished:
+            skimmed = self._skimming or entry.first_skipped is not None
+            if entry.completed is None or (entry.skimmed and not skimmed):
+                entry = replace(entry, completed=int(time.time()), skimmed=skimmed)
+            entry.first_skipped = None
+        self._history.insert(0, replace(entry, position=pos, finished=finished, interrupted=interrupted))
+        if len(self._history) > 10:
+            self._remaining.pop(self._history.pop().passage.key, None)
         self._sync(self._history[0])
 
     def read(self, passage: Passage | str, start: int = 0, skim: bool = False, returning: bool = False):
         self._cancel_reading_open()
         if isinstance(passage, str):
             passage = Passage(passage)
+        previous = self._entry(passage.key)
         self._history = [entry for entry in self._history if entry.passage.key != passage.key]
         if self.active() and self._passage.key != passage.key:
             self._remember(interrupted=not returning)
+        saved = self._places.get(passage.key, {})
+        self._current = Bookmark(passage, start, skim, interrupted=False,
+                                 completed=previous.completed if previous else saved.get("completed"),
+                                 skimmed=previous.skimmed if previous else bool(saved.get("skimmed")),
+                                 listened=previous.listened if previous else saved.get("listened", 0.0),
+                                 first_skipped=previous.first_skipped if previous else saved.get("first_skipped"))
         self._begin(passage, start, skim, stored=True)
         self.checkpoint()
         self.historyChanged.emit()
@@ -343,16 +402,22 @@ class Backend(QObject):
             self._astral = [i for i, ch in enumerate(passage.text) if ord(ch) > 0xffff]
         self._skimming = bool(skim and self._skim and self._skim.skipped)
         if stored and self._skimming:
-            spoken = self._skim.spoken(start)
-            if spoken is None:
-                spoken = self._skim.next_start(start)
-            start = self._skim.starts[-1] if spoken is None else spoken
-        self._play(start, preview, keep_pause=not changed)
+            if self._current.first_skipped is None:
+                self._current.first_skipped = self._skim.skipped[0][0]
+            start = self._skim.resume(start)
+        self._play(start, preview, keep_pause=not changed, new_reading=stored)
         if changed:
             self.textChanged.emit()
         self.skimChanged.emit()
 
-    def _play(self, start: int, preview: str | None = None, keep_pause=True):
+    def _play(self, start: int, preview: str | None = None, keep_pause=True, new_reading=False):
+        if self.active() and not new_reading:
+            self._current.listened = self._listened()
+        self._listening_start = 0.0
+        if self._current and not self._skimming:
+            gap = self._current.first_skipped
+            if gap is not None and start <= gap:
+                self._current.first_skipped = None
         paused = keep_pause and preview is None and self._reader_shown and self.engine.player.paused
         self._paused_at = None
         text = self._skim.text if self._skimming else self._source
@@ -361,8 +426,9 @@ class Backend(QObject):
         if text != self._text:
             self._sentences = [pos for pos, part in sentences(text, 0) if part.strip()]
             self._text = text
-            self._word_ends = array("I", (m.end() for m in re.finditer(r"\w+", text)))
+            self._letter_ends = array("I", (m.end() for m in re.finditer(r"[^\W_]", text)))
             self._marks, self._prefix, self._timeline_speed = [], np.empty(0), None
+            self._pace = 1 / LETTERS_PER_SECOND
         self._rebase(start, self.settings["speed"])
         self.wordChanged.emit()
         self._preview = preview
@@ -379,9 +445,20 @@ class Backend(QObject):
         if job is None or job.id == self._absorbed or job.text != self._text:
             return
         self._absorbed = job.id
+        if job.words:
+            self._pace = self._job_pace(job) * job.speed
         self._marks = [m for m in self._marks if m[1] < job.start]
         self._marks += [(self._offset + w.t0, w.c0) for w in list(job.words)]
         self._prefix = np.concatenate((self._prefix, job.envelope))
+
+    def _job_pace(self, job) -> float:
+        """Seconds per letter at the job's speed, measured from the audio so far."""
+        ends = self._letter_ends
+        synthesized = job.words[-1].c1 if job.words else job.start
+        letters = max(0, bisect_right(ends, synthesized) - bisect_right(ends, job.start))
+        # the longer the text, the more a few odd sentences would swing the total
+        prior = min(20000, max(100, 0.2 * len(ends)))
+        return (job.duration + prior * self._pace / job.speed) / (letters + prior)
 
     def _rebase(self, start: int, speed: float):
         """Places a new job starting at `start` on the timeline, estimating any time never synthesized."""
@@ -399,7 +476,7 @@ class Backend(QObject):
             at = exact
         else:
             t0, c0 = before[-1] if before else (0.0, 0)
-            at = t0 + len(re.findall(r"\w+", self._text[c0:start])) / (WORDS_PER_SECOND * speed)
+            at = t0 + (bisect_right(self._letter_ends, start) - bisect_right(self._letter_ends, c0)) * self._pace / speed
         self._marks = before
         steps = round(at / ENVELOPE_STEP)
         self._prefix = np.concatenate((self._prefix[:steps], np.zeros(max(0, steps - len(self._prefix)))))
@@ -497,7 +574,14 @@ class Backend(QObject):
 
     @Slot()
     def clearHistory(self):
+        for entry in self._history:
+            self._remaining.pop(entry.passage.key, None)
         self._history.clear()
+        if self.currentKey and self.currentKey not in self._places:
+            self._current.completed = None
+            self._current.skimmed = False
+            self._current.listened = 0.0
+            self._listening_start = self.engine.player.position()
         self._sync(self._entry(self.currentKey))
         self.historyChanged.emit()
 
@@ -516,14 +600,23 @@ class Backend(QObject):
             pos = self._skim.original(pos)
         else:
             spoken = self._skim.spoken(pos)
-            pos = spoken if spoken is not None else self._skim.next_start(pos)
-            if pos is None:
+            if spoken is None:
+                spoken = self._skim.next_start(pos)
+            if spoken is None:
                 return
+            # Keep the earliest gap until full narration resumes at or before it.
+            gap = next((max(a, pos) for a, b in self._skim.skipped if b > pos), None)
+            if gap is None:
+                return
+            if self._current.first_skipped is None or gap < self._current.first_skipped:
+                self._current.first_skipped = gap
+            pos = spoken
         self._begin(self._passage, pos, not self._skimming)
 
     def _finish(self):
         self._absorb()
         self.engine.stop()
+        self._current = None
         self.ticker.stop()
         self._preview = None
         self._set_state("idle")
@@ -553,6 +646,10 @@ class Backend(QObject):
             if index >= pos:
                 break
             pos -= 1
+        gap = self._passage.unspoken
+        if gap and gap[0] <= pos < gap[1]:
+            # nothing there is spoken, so playing from it would end the reading as finished
+            return
         self.jump(pos, full=True)
 
     def jump(self, pos: int, full: bool = False):
@@ -624,8 +721,8 @@ class Backend(QObject):
             self.wordChanged.emit()
         pos = e.player.position()
         synthesized = job.words[-1].c1 if job.words else job.start
-        remaining = len(self._word_ends) - bisect_right(self._word_ends, synthesized)
-        estimate = job.duration if job.synth_done else job.duration + remaining / (WORDS_PER_SECOND * job.speed)
+        remaining = len(self._letter_ends) - bisect_right(self._letter_ends, synthesized)
+        estimate = job.duration if job.synth_done else job.duration + remaining * self._job_pace(job)
         self._elapsed, self._total = self._offset + pos, self._offset + max(estimate, pos)
         step = int(pos / 0.08)
         self._level = job.envelope[step] if step < len(job.envelope) else 0.0
@@ -727,10 +824,11 @@ class Backend(QObject):
             cursor.setPosition(self._qt_position(start))
             cursor.setPosition(self._qt_position(end), QTextCursor.KeepAnchor)
             cursor.mergeCharFormat(emphasis)
-        if self._skimming:
+        unspoken = [self._passage.unspoken] if self._passage.unspoken else []
+        if self._skimming or unspoken:
             fmt = QTextCharFormat()
             fmt.setForeground(muted)
-            for start, end in self._skim.skipped:
+            for start, end in unspoken + (self._skim.skipped if self._skimming else []):
                 cursor.setPosition(self._qt_position(start))
                 cursor.setPosition(self._qt_position(end), QTextCursor.KeepAnchor)
                 cursor.mergeCharFormat(fmt)
@@ -831,8 +929,9 @@ class Backend(QObject):
     def history(self):
         return [{"id": entry.passage.key, "source": entry.passage.source,
                  "title": entry.passage.text[:100].replace("\n", " "), "finished": entry.finished,
-                 "skim": entry.skim, "position": entry.position,
-                 "size": len(entry.passage.text)} for entry in self._history]
+                 "skim": entry.skim, "position": entry.position, "size": len(entry.passage.text),
+                 "completed": entry.completed, "skimmed": entry.skimmed,
+                 "left": self._left(entry.passage.key, entry.position, entry.skim)} for entry in self._history]
 
     canResume = Property(bool, lambda s: s._previous() >= 0, notify=historyChanged)
     canSkim = Property(bool, lambda s: bool(s._skim and s._skim.skipped), notify=skimChanged)

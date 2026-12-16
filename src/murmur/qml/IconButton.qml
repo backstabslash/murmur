@@ -14,6 +14,7 @@ Item {
     readonly property color fillHover: deck ? Theme.deckLitHover : "#ffd4a6"
     readonly property color fillInk: deck ? Theme.deckLitInk : Theme.ink
     readonly property color overlay: deck ? Theme.deckHover : "white"
+    readonly property alias hovered: area.containsMouse
     signal clicked()
     activeFocusOnTab: true
     Accessible.role: Accessible.Button

@@ -14,7 +14,8 @@ from . import paths, text
 def send(cmd: str, body: str | text.Passage = "", spawn: bool = True, selection: bool = False) -> str | None:
     """The daemon's reply, or None when it isn't running and couldn't be started."""
     passage = body if isinstance(body, text.Passage) else text.Passage(body)
-    payload = {"cmd": cmd, "text": passage.text, "styles": passage.styles, "source": passage.source, "selection": selection}
+    payload = {"cmd": cmd, "text": passage.text, "styles": passage.styles, "source": passage.source,
+               "is_pdf": passage.is_pdf, "selection": selection}
     msg = (json.dumps(payload) + "\n").encode()
     deadline = time.monotonic() + 20
     spawned = False

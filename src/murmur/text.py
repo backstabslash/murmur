@@ -20,6 +20,8 @@ EMPHASIS = re.compile(r"(?<![\w*])(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?![\w*])")
 # HTML emphasis arrives in private-use marks, so asterisks and underscores in the page stay literal
 MARKED = re.compile("([\ue010\ue011])([^\ue010-\ue012]+)\ue012")
 ARROW = re.compile(r"(?<=\w)\s*[→⇒⟶➜➔]\s*(?=\w)")
+REFERENCES = re.compile(r"(?mi)^(?:\d+\.?[ \t]*)?(?:references|bibliography)[ \t]*$")
+CITATION = re.compile(r"^\[\d+\]\s|doi:\s*10\.|doi\.org/10\.|[,(.]\s*(?:19|20)\d{2}\b", re.I)
 
 
 def _speak_code(code: str) -> str:
@@ -48,10 +50,32 @@ class Passage:
     text: str
     styles: tuple[tuple[int, int, str], ...] = ()
     source: str = ""
+    is_pdf: bool | None = None
 
     @cached_property
     def key(self):
         return hashlib.sha256((self.source + "\0" + self.text).encode()).hexdigest()
+
+    @cached_property
+    def unspoken(self) -> tuple[int, int] | None:
+        """A paper's bibliography, which is shown but not read aloud."""
+        pdf = self.is_pdf
+        if pdf is None:
+            pdf = self.source.split("?", 1)[0].split("#", 1)[0].lower().endswith(".pdf")
+        if not pdf:
+            return None
+        heads = [m for m in REFERENCES.finditer(self.text) if m.start() > len(self.text) * 0.3]
+        if not heads:
+            return None
+        head = heads[-1]
+        headings = {a for a, _, style in self.styles if style in ("heading", "title")}
+        end = head.end()
+        for line in re.finditer(r"[^\n]+", self.text[head.end():]):
+            start = head.end() + line.start()
+            if start in headings or not CITATION.search(line[0]):
+                break
+            end = head.end() + line.end()
+        return (head.start(), end) if end > head.end() else None
 
     def narration(self) -> str:
         # Keep character offsets identical for speech, highlighting and double-clicks.
@@ -61,7 +85,11 @@ class Passage:
             if style == "marker" and last <= start < end <= len(self.text):
                 parts.extend((self.text[last:start], " " * (end - start)))
                 last = end
-        return "".join(parts) + self.text[last:]
+        spoken = "".join(parts) + self.text[last:]
+        if self.unspoken:
+            start, end = self.unspoken
+            spoken = spoken[:start] + re.sub(r"[^\n]", " ", spoken[start:end]) + spoken[end:]
+        return spoken
 
 
 def _inline(line: str, offset: int, styles: list, selection: bool, emphasis: re.Pattern | None) -> str:

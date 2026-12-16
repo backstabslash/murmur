@@ -18,6 +18,11 @@ class Bookmark:
     skim: bool
     finished: bool = False
     interrupted: bool = True
+    # First full finish, or first skim until then. Zero means the date is unknown.
+    completed: int | None = None
+    skimmed: bool = False
+    listened: float = 0.0
+    first_skipped: int | None = None
 
 
 class Skim:
@@ -66,6 +71,12 @@ class Skim:
             if pos - offset < end:
                 return pos - offset
         return None
+
+    def resume(self, pos: int) -> int:
+        spoken = self.spoken(pos)
+        if spoken is None:
+            spoken = self.next_start(pos)
+        return self.starts[-1] if spoken is None else spoken
 
     def next_start(self, pos: int) -> int | None:
         return next((s for s, d in zip(self.starts, self.offsets) if s + d > pos), None)
