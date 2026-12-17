@@ -16,6 +16,7 @@ dependencies = [
     "sounddevice>=0.5",
     "pyside6-essentials>=6.8",
     "pypdf>=7.4.0",
+    "truststore>=0.10.4",
 ]
 
 [project.optional-dependencies]

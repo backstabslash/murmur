@@ -1,15 +1,17 @@
 import json
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import URLError
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer, QUrl
 from PySide6.QtTest import QSignalSpy
 
 from murmur import cli, paths, text
 from murmur.backend import Backend
-from murmur.engine import Engine, Job, Player, Word
+from murmur.engine import NO_NETWORK, UNTRUSTED, Engine, Job, Player, Word, network_error
 from murmur.paths import DEFAULTS
 from murmur.reading import Skim
 
@@ -59,6 +61,11 @@ class ReadingTests(unittest.TestCase):
     def tearDown(self):
         self.reader.stop()
         self.reader.idle.stop()
+
+    def test_download_error_tells_a_bad_certificate_from_no_network(self):
+        self.assertEqual(network_error(URLError(ssl.SSLCertVerificationError("self-signed"))), UNTRUSTED)
+        self.assertEqual(network_error(URLError(ConnectionRefusedError())), NO_NETWORK)
+        self.assertEqual(network_error(TimeoutError()), NO_NETWORK)
 
     def test_markdown_layout_and_narration(self):
         passage = text.from_markdown("# Plan\n- **Start** here.\n  + _Next_ task.\n12. Done.")

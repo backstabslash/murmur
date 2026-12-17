@@ -4,6 +4,7 @@ import http.client
 import json
 import queue
 import re
+import ssl
 import threading
 import time
 import urllib.error
@@ -27,8 +28,14 @@ LATENCY = 0.25
 # seconds of audio synthesized ahead of the speaker; a long article would otherwise queue an hour of it
 AHEAD = 30
 NO_NETWORK = "Can't download the voice. Check your connection."
+UNTRUSTED = "Can't download the voice. A proxy or VPN may be using an untrusted certificate."
 NO_AUDIO = "No audio output. Check your sound settings."
 NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
+
+
+def network_error(error: Exception) -> str:
+    reason = getattr(error, "reason", error)
+    return UNTRUSTED if isinstance(reason, ssl.SSLCertVerificationError) else NO_NETWORK
 
 
 @dataclass
@@ -222,8 +229,8 @@ class Engine:
                     continue
             try:
                 self._synth(job)
-            except NETWORK_ERRORS:
-                job.error = NO_NETWORK
+            except NETWORK_ERRORS as e:
+                job.error = network_error(e)
             except Exception as e:
                 job.error = str(e)
             job.synth_done = True
@@ -244,8 +251,8 @@ class Engine:
             self._g2p_for("af_heart")
             self.voice_style("af_heart")
             self.ready = True
-        except NETWORK_ERRORS:
-            self.load_error = NO_NETWORK
+        except NETWORK_ERRORS as e:
+            self.load_error = network_error(e)
         except Exception as e:
             self.load_error = f"Couldn't load the voice: {e}"
         finally:

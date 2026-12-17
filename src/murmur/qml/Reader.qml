@@ -13,6 +13,8 @@ Window {
     // a tool window keeps it off the Windows taskbar; on macOS it would hide whenever another app is active
     flags: (Qt.platform.os === "windows" ? Qt.Tool : Qt.Window) | Qt.FramelessWindowHint
            | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+           // macOS would outline the shadow drawn below with one of its own
+           | Qt.NoDropShadowWindowHint
     visible: false
 
     readonly property bool shown: backend.readerShown

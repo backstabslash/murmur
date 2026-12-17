@@ -196,7 +196,9 @@ def main():
         sys.exit(read(text.from_markdown(" ".join(args.words) or sys.stdin.read()), "say"))
     if args.cmd == "open":
         from http.client import HTTPException
+        import truststore
         from .sources import load
+        truststore.inject_into_ssl()
         try:
             passage = load(args.source)
         except (OSError, ValueError, LookupError, HTTPException) as error:

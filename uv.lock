@@ -527,6 +527,7 @@ dependencies = [
     { name = "pyside6-essentials" },
     { name = "sounddevice" },
     { name = "spacy" },
+    { name = "truststore" },
 ]
 
 [package.optional-dependencies]
@@ -553,6 +554,7 @@ requires-dist = [
     { name = "pyside6-essentials", specifier = ">=6.8" },
     { name = "sounddevice", specifier = ">=0.5" },
     { name = "spacy", specifier = ">=3.7" },
+    { name = "truststore", specifier = ">=0.10.4" },
 ]
 provides-extras = ["sync"]
 

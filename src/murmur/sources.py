@@ -15,17 +15,25 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_PDF = 64 * 1024 * 1024
 BLOCKS = {"p", "div", "br", "section", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "main", "article",
           "header", "dl", "dt", "dd", "figcaption", "pre", "table", "details", "summary", "address"}
-SKIP = {"head", "script", "style", "noscript", "nav", "footer", "aside", "svg", "template", "button", "select",
-        "textarea", "label", "dialog", "iframe", "object"}
+# elements that make up lines of text rather than hold a story
+TEXTUAL = {"p", "li", "dt", "dd", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "header", "figcaption",
+           "summary", "a", "span", "ul", "ol", "dl"}
+BREAKS = BLOCKS | {"tr", "td", "th", "ul", "ol", "nav", "aside", "footer", "form", "noscript", "body"}
+NEVER = {"head", "script", "style", "svg", "template", "button", "select", "textarea", "label", "dialog", "iframe", "object"}
+SKIP = {"noscript", "nav", "footer", "aside"}
 BODY = re.compile(r"(?:^|[ _-])(?:mdx-content|article-body|post-content|entry-content|story-body)(?:$|[ _-])")
 NOISE = re.compile(r"(?:^|[ _-])(?:byline|metadata|post-meta|share|social|cookie|consent|gdpr|newsletter|subscribe|"
-                   r"related|recommended|comments|sidebar|breadcrumbs?|promo|advert|popup|modal|headerlink|sr-only|visually-hidden)"
-                   r"(?:$|[ _-])")
+                   r"related|recommended|sidebar|breadcrumbs?|promo|advert|popup|modal|headerlink|sr-only|visually-hidden|"
+                   r"footer|masthead|sign-?up)(?:$|[ _-])")
+CONSENT = re.compile(r"(?:^|[ _-])(?:cookie|consent|gdpr)(?:$|[ _-])")
+COMMENTS = re.compile(r"(?:^|[ _-])(?:comments|comment-?(?:list|form|area|section|respond|thread)|disqus)(?:$|[ _-])")
 # has-sidebar or no-comments describes the layout around an element, not the element
 MODIFIER = re.compile(r"(?:^|[_-])(?:has|with|no)[_-]")
 # themes put classes like sidebar-left or modal-open on the page itself
 STRUCTURE = {"html", "body", "main", "article"}
-NOISE_ROLES = {"navigation", "banner", "dialog", "alertdialog", "contentinfo", "complementary", "search", "menu", "menubar"}
+NOISE_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar"}
+# React's scripts that move a late part of the page (S:) into its place (B: or P:)
+STREAMED = re.compile(r'\$R[CRS]\("([BPS]:\w+)","([BPS]:\w+)"')
 CODE = re.compile(r"(?:^|[ _-])(?:highlight|code|sourcecode|syntax|language|lang|hljs|prism)(?:$|[ _-])")
 INVISIBLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden")
 HEAD = {"title", "meta", "link", "style", "script", "base", "noscript", "template"}
@@ -41,6 +49,8 @@ IMPLIED = (
     ({"td", "th"}, {"td", "th", "tr"}, {"table", "tr"}),
     ({"tr"}, {"tr"}, {"table"}),
 )
+# their ids are made from the heading's own words, so "cookie-objects" says nothing about the layout
+ANCHORED = {"section", "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "dt", "dd", "span"}
 OPTIONAL = {"p", "li", "dt", "dd", "td", "th", "tr"}
 # private-use marks stand in for emphasis until the whole span is known
 INLINE = {"strong": "\ue000", "b": "\ue000", "em": "\ue001", "i": "\ue001"}
@@ -67,184 +77,339 @@ def _emphasis(content: str) -> str:
     return re.sub("[\ue000-\ue003]", "", SPAN.sub(mark, content))
 
 
-class Page(HTMLParser):
-    def __init__(self, keep=frozenset()):
-        super().__init__()
-        self.keep = keep
-        self.source = []
-        self.tags = 0
-        # elements hidden only by their class name: paragraph text inside, and whether they hold a landmark
-        self.noisy = {}
-        self.prose = self.landed = 0
-        self.stack = []
-        self.parts = []
-        self.regions = {"body": [], "article": [], "main": []}
-        self.blocks = []
-        self.paragraphs = 0
-        self.titles = []
-        self.paras = []
-        self.lists = []
+class _Node:
+    def __init__(self, tag="", parent=None):
+        self.tag = tag
+        self.classes = ""
+        self.parent = parent
+        self.children = []
+        # why it's skipped: "never", "tag", "class", "consent" or "comments"
+        self.hide = ""
+        self.region = ""
+        self.start = None
+        self.paragraph = False
+        # on a <pre>, whether it holds code, which isn't read aloud
+        self.code = False
+        # characters of text, of links that stand on their own, and of both with short lines counted in full
+        self.prose = self.links = self.length = 0
 
-    def feed(self, data):
-        self.source.append(data)
-        super().feed(data)
+    def above(self):
+        node = self
+        while node := node.parent:
+            yield node
+
+    def walk(self, hidden=None):
+        """Each piece of text with None, and each visible element with True as it opens and False as it closes."""
+        stack = [(self, iter(self.children))]
+        yield self, True
+        while stack:
+            node, rest = stack[-1]
+            for child in rest:
+                if isinstance(child, str):
+                    yield child, None
+                elif not child.hide:
+                    yield child, True
+                    stack.append((child, iter(child.children)))
+                    break
+                elif hidden is not None:
+                    hidden.append(child)
+            else:
+                yield node, False
+                stack.pop()
+
+    def text(self):
+        return "".join(item for item, opens in self.walk() if opens is None)
+
+
+class Page(HTMLParser):
+    """Keeps the whole page as a tree, so what to read is decided by how much text each part turns out to hold."""
+
+    def __init__(self):
+        super().__init__()
+        self.root = self.node = _Node()
+        self.headings = []
+        self.streamed = {}
+        self.moves = []
 
     def handle_starttag(self, tag, attrs):
-        self.tags += 1
         attrs = dict(attrs)
-        classes = " ".join(filter(None, (attrs.get("class"), attrs.get("id")))).lower()
-        named = " ".join(name for name in classes.split() if not MODIFIER.search(name))
         # </head> is optional
-        if self.stack and self.stack[-1][0] == "head" and tag not in HEAD:
-            self.stack.pop()
+        if self.node.tag == "head" and tag not in HEAD:
+            self.node = self.node.parent
         for open_tags, closers, scope in IMPLIED:
             if tag in closers:
-                for entry in reversed(self.stack):
-                    if entry[0] in open_tags:
-                        self.handle_endtag(entry[0])
-                        break
-                    if entry[0] in scope:
-                        break
-        hard = (self.stack and self.stack[-1][7]) or tag in SKIP or "hidden" in attrs or (
-            attrs.get("aria-hidden") == "true" or attrs.get("role") in NOISE_ROLES
-            or attrs.get("rel") == "author" or INVISIBLE.search((attrs.get("style") or "").lower()))
-        noisy = tag not in STRUCTURE and NOISE.search(named)
-        if noisy:
-            self.noisy[self.tags] = [0, False]
-        hidden = hard or (self.stack and self.stack[-1][1]) or noisy and self.tags not in self.keep
-        region = tag if tag in ("article", "main") else None
+                node = self.node
+                while node.parent and node.tag not in open_tags and node.tag not in scope:
+                    node = node.parent
+                if node.tag in open_tags:
+                    self.node = node.parent
+        node = _Node(tag, self.node)
+        classes = " ".join(filter(None, (attrs.get("class"), attrs.get("id")))).lower()
+        node.classes = (attrs.get("class") or "").lower()
+        node.hide = self._hide(tag, attrs, node.classes if tag in ANCHORED else classes)
+        if tag in ("article", "main"):
+            node.region = tag
+        elif attrs.get("role") == "main":
+            node.region = "main"
         if BODY.search(classes) or attrs.get("itemprop") == "articleBody":
-            region = "body"
-        if region:
-            for entry in self.stack:
-                if entry[6] in self.noisy:
-                    self.noisy[entry[6]][1] = True
-        if tag == "code":
-            for entry in reversed(self.stack):
-                if entry[0] == "pre":
-                    entry[5] = True
-                    break
+            node.region = "body"
+        # Mintlify docs write paragraphs as <span data-as="p">
+        node.paragraph = tag == "p" or attrs.get("data-as") == "p"
+        node.code = self.node.code or bool(CODE.search(classes))
+        if tag == "code" and (block := next((above for above in node.above() if above.tag == "pre"), None)):
+            block.code = True
+        node.start = attrs.get("start")
+        if re.match("[BPS]:", attrs.get("id") or ""):
+            self.streamed[attrs["id"]] = node
+        if tag == "h1":
+            self.headings.append(node)
+        self.node.children.append(node)
         if tag not in VOID:
-            # the paragraph text inside, to find the story on pages without landmarks, and whether it holds code
-            self.stack.append([tag, bool(hidden), region, len(self.parts), 0,
-                               bool(CODE.search(classes)) or bool(self.stack and self.stack[-1][5]),
-                               self.tags if noisy else None, bool(hard)])
-        if hidden:
-            return
-        if tag == "p" and self.parts and LIST_MARK.fullmatch(self.parts[-1].lstrip(ORDINAL)):
-            return
-        if tag in BLOCKS or tag == "tr":
-            self.parts.append("\n\n")
-        if tag in ("ol", "ul"):
-            start = attrs.get("start") or "1"
-            self.lists.append(int(start) if tag == "ol" and start.isdecimal() and len(start) < 10 else None)
-        elif tag == "li":
-            if self.lists and self.lists[-1] is not None:
-                self.parts.append(f"{ORDINAL}{self.lists[-1]}. ")
-                self.lists[-1] += 1
-            else:
-                self.parts.append("• ")
-        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self.parts.append("#" * int(tag[1]) + " ")
-        elif tag in INLINE and not any(entry[0] in INLINE for entry in self.stack[:-1]):
-            self.parts.append(INLINE[tag])
+            self.node = node
+
+    def _hide(self, tag, attrs, classes):
+        role = attrs.get("role")
+        names = "" if tag in STRUCTURE else " ".join(name for name in classes.split() if not MODIFIER.search(name))
+        if tag in NEVER or attrs.get("rel") == "author" or role in ("dialog", "alertdialog"):
+            return "never"
+        if CONSENT.search(names):
+            return "consent"
+        if COMMENTS.search(names):
+            # a thread hides as one, so its size can be weighed against the rest of the page
+            return "" if any(node.hide == "comments" for node in (self.node, *self.node.above())) else "comments"
+        if (tag in SKIP or role in NOISE_ROLES or "hidden" in attrs or attrs.get("aria-hidden") == "true"
+                or INVISIBLE.search((attrs.get("style") or "").lower())):
+            return "tag"
+        return "class" if NOISE.search(names) else ""
 
     def handle_endtag(self, tag):
-        if tag in VOID:
-            return
-        for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == tag:
-                break
-        else:
-            return
-        for name in reversed([entry[0] for entry in self.stack[i + 1:] if entry[0] in OPTIONAL]):
-            self.handle_endtag(name)
-        _, hidden, region, start, inside, code = self.stack[i][:6]
-        del self.stack[i:]
-        if hidden:
-            return
-        if tag == "pre" and code:
-            # like Markdown fences
-            self.parts[start:] = ["\n\n(code skipped)"]
-        if tag == "tr" and self.parts and self.parts[-1] == " | ":
-            self.parts.pop()
-        if tag in BLOCKS or tag == "tr":
-            self.parts.append("\n\n")
-        elif tag in ("th", "td") and self._content((start, len(self.parts))).strip():
-            self.parts.append(" | ")
-        elif tag in INLINE and not any(entry[0] in INLINE for entry in self.stack):
-            self.parts.append(chr(ord(INLINE[tag]) + 2))
-        elif tag in ("ol", "ul") and self.lists:
-            self.lists.pop()
-        if region and not any(entry[2] == region for entry in self.stack):
-            self.regions[region].append((start, len(self.parts)))
-        if tag == "h1":
-            self.titles.append((start, len(self.parts)))
-        if tag == "p":
-            self.paras.append((start, len(self.parts)))
-            length = len(self._content((start, len(self.parts))).strip())
-            self.paragraphs += length
-            for entry in self.stack:
-                entry[4] += length
-        elif inside:
-            self.blocks.append((start, len(self.parts), inside))
+        for node in (self.node, *self.node.above()):
+            if node.parent and node.tag == tag:
+                self.node = node.parent
+                return
 
     def handle_data(self, data):
-        if self.stack and not self.stack[-1][7] and any(entry[0] == "p" for entry in self.stack):
-            length = len(data.strip())
-            self.prose += length
-            if not self.stack[-1][1] and any(entry[2] for entry in self.stack):
-                self.landed += length
-            for entry in self.stack:
-                if entry[6] in self.noisy:
-                    self.noisy[entry[6]][0] += length
-        if not self.stack or not self.stack[-1][1]:
-            self.parts.append(re.sub(r"\s+", " ", data))
+        if self.node.tag == "script":
+            self.moves += STREAMED.findall(data)
+        else:
+            self.node.children.append(re.sub(r"\s+", " ", data))
 
-    def _content(self, span):
-        return "".join(self.parts[span[0]:span[1]]) if span else ""
-
-    def _prose(self, span):
-        return sum(len(self._content(p).strip()) for p in self.paras if span[0] <= p[0] and p[1] <= span[1])
-
-    def passage(self):
-        if not self.keep and not self.landed:
-            # a layout class like content-sidebar-wrap can sit on the wrapper around the whole story
-            visible = self.paragraphs
-            wrappers = {tag for tag, (length, landmark) in self.noisy.items()
-                        if 2 * length > self.prose and (landmark or length > 500 and 5 * visible < length)}
-            if wrappers:
-                page = Page(frozenset(wrappers))
-                page.feed("".join(self.source))
-                page.close()
-                return page.passage()
-        best = {kind: max(spans, key=lambda span: len(self._content(span))) for kind, spans in self.regions.items() if spans}
-        article, main = best.get("article"), best.get("main")
-        # the tightest block with most of the paragraphs leaves out menus and tools, even inside main
-        dense = min((block[:2] for block in self.blocks if 4 * block[2] >= 3 * self.paragraphs),
-                    key=lambda span: len(self._content(span)), default=None)
-        # a teaser card is an article too; the story is the longer main or block of paragraphs around it
-        if article and 2 * len(self._content(article)) < max(len(self._content(main)), len(self._content(dense))):
-            article = None
-        # a "latest posts" card can carry a body class too
-        body = best.get("body")
-        rivals = [span for span in (article, dense) if span and body and not span[0] <= body[0] < body[1] <= span[1]]
-        if any(2 * self._prose(body) < self._prose(span) for span in rivals):
-            body = None
-        for span, titled in ((body, True), (article, False), (dense, True), (main, False)):
-            if not span:
+    def _place_streamed(self):
+        for pair in self.moves:
+            name, moved = sorted(pair)
+            place, part = self.streamed.get(name), self.streamed.get(moved)
+            if not place or not part or part in (place, *place.above()) or place in part.above():
                 continue
-            start, end = span
-            content = self._content(span)
-            title = next((t for t in reversed(self.titles) if t[1] <= start), None)
-            if titled and title and not any(start <= t[0] < end for t in self.titles):
-                # Some publishers put the headline and introduction just above the body, among menus and bylines.
-                content = "".join(self._content(part) + "\n\n" for part in [title] + [
-                    p for p in self.paras if title[1] <= p[0] and p[1] <= start]) + content
-            content = _emphasis(content)
-            if content.strip():
-                return from_html(content)
-        return from_html(_emphasis("".join(self.parts)))
+            part.parent.children.remove(part)
+            siblings = place.parent.children
+            siblings[siblings.index(place)] = part
+            del self.streamed[name]
+            part.parent, part.hide = place.parent, ""
+
+    def _measure(self, root):
+        """Count the text in each visible element, whatever its tags. Returns those elements and the hidden ones."""
+        stack, nodes, hidden = [], [], []
+        size = linked = links = code = 0
+        for item, opens in root.walk(hidden):
+            if opens is None:
+                length = 0 if code else len(item.strip())
+                size += length
+                linked += length if links else 0
+                continue
+            if size and (item.tag in BREAKS or item.paragraph or item is root):
+                stack[-1].length += size
+                if 2 * linked > size:
+                    stack[-1].links += linked
+                else:
+                    # a short line is more often a label than a sentence
+                    stack[-1].prose += size * min(1, size / 40)
+                size = linked = 0
+            links += (item.tag == "a") * (1 if opens else -1)
+            code += (item.tag == "pre" and item.code) * (1 if opens else -1)
+            if opens:
+                item.prose = item.links = item.length = 0
+                stack.append(item)
+            else:
+                nodes.append(stack.pop())
+                if stack:
+                    stack[-1].prose += item.prose
+                    stack[-1].links += item.links
+                    stack[-1].length += item.length
+        return nodes, hidden
+
+    def _reveal(self):
+        """Show what a rule hid when it turns out to be the story, like a sidebar class on the wrapper around it."""
+        while True:
+            nodes, queue = self._measure(self.root)
+            visible = self.root.prose
+            told = any(node.region in ("article", "body") and node.prose for node in nodes)
+            landed = told or any(node.region and node.prose for node in nodes)
+            titled = any(node.tag == "h1" and node.length for node in nodes)
+            found, collapsed = [], []
+            while queue:
+                node = queue.pop()
+                if node.hide == "never":
+                    continue
+                inside, deeper = self._measure(node)
+                queue += deeper
+                kinds = {above.hide for above in (node, *node.above())}
+                # a comment thread or a cookie notice doesn't hold the page's own headline
+                wrapper = any(part.region == "main" or part.tag == "h1" for part in inside)
+                if kinds & {"comments", "consent"} and not wrapper:
+                    # on a forum the comments are the story
+                    if "consent" not in kinds and not told and visible < 300 and node.prose > max(200, 3 * visible):
+                        found.append(node)
+                elif landed and not any(part.region for part in (*inside, *node.above())):
+                    # beside a landmark with text in it, these are the site's menus, footer and teasers
+                    continue
+                elif "tag" in kinds:
+                    collapsed.append(node)
+                elif landed and (node.links > 0.3 * node.prose or titled and node.prose < 4 * visible):
+                    # related posts can outweigh a short story, but not by as much as a story outweighs its title
+                    continue
+                elif node.prose > visible and (node.prose > 200 or any(part.region for part in inside)):
+                    found.append(node)
+            if found:
+                found = [max(found, key=lambda node: node.prose)]
+            elif sum(node.prose for node in collapsed) > 2 * max(200, visible):
+                found = collapsed
+            else:
+                return
+            for node in found:
+                for shown in (node, *node.above()):
+                    shown.hide = ""
+
+    def _story(self):
+        """The tightest element that still holds most of the text, starting from a landmark where one does."""
+        def size(node):
+            # links count a little, so a page that is a list of links beats its cookie notice
+            return node.prose + node.links / 10
+
+        nodes, _ = self._measure(self.root)
+        story = self.root
+        for region, share in (("body", 0.35), ("article", 0.5), ("main", 0.5)):
+            marked = max((node for node in nodes if node.region == region), key=size, default=None)
+            if marked and size(marked) >= share * size(self.root) > 0:
+                story = marked
+                break
+        least = 0.85 * size(story)
+        while least:
+            inner = next((node for node in story.children if not isinstance(node, str) and not node.hide
+                          and node.tag not in TEXTUAL and size(node) >= least), None)
+            if not inner or any(node.region for node in (story, *story.above())) and self._has_more(story, inner):
+                break
+            story = inner
+        return story
+
+    def _has_more(self, story, inner):
+        """Whether the article goes on beside its largest part, where small boxes are mostly bios and sign-ups."""
+        for node in story.children:
+            if isinstance(node, str):
+                if len(node.strip()) > 20:
+                    return True
+            elif node is not inner and not node.hide and node.tag not in ("header", "h1") and node.prose > 3 * node.links:
+                line = node.paragraph or node.tag in ("h2", "h3", "h4", "h5", "h6")
+                # one story is often split over several boxes of the same kind, like the replies in a thread
+                alike = inner.classes and (node.tag, node.classes) == (inner.tag, inner.classes)
+                if line and node.length > 20 or node.prose > max(60, 0 if alike else 0.1 * inner.prose):
+                    return True
+        return False
+
+    def _drop_link_lists(self, story):
+        nodes, _ = self._measure(story)
+        if story.links <= 0.3 * story.prose:
+            for node in nodes:
+                if (node is not story and node.tag in ("div", "section", "ul", "ol", "table", "dl")
+                        and node.links > max(150, 0.8 * node.length)):
+                    node.hide = "class"
+
+    def _lead(self, story):
+        """Some publishers put the headline and introduction just above the body, among menus and bylines."""
+        own, before = False, 0
+        for node, opens in story.walk():
+            if opens is None:
+                before += len(node.strip())
+            elif opens and node.tag == "h1":
+                # some articles use it for their sections too
+                own = True
+                if before < 200:
+                    return []
+                break
+        lead = []
+        for node, opens in self.root.walk():
+            if node is story:
+                break
+            if opens is False:
+                if node.tag == "h1" and node.text().strip():
+                    lead = [node]
+                elif lead and (node.paragraph or node.tag in ("h2", "h3")):
+                    lead.append(node)
+        if not lead and not own and story.length:
+            # a rule for site headers can catch the story's own
+            around = (story, *story.above())
+            lead = [node for node in self.headings if node.text().strip()
+                    and not any(above.hide in ("never", "consent") for above in (node, *node.above()))
+                    and next((above for above in node.above() if above.region), self.root) in around][:1]
+        return lead
+
+    def _render(self, root):
+        parts, starts, lists = [], [], []
+        # only the outermost emphasis is marked
+        inline = 0
+        for node, opens in root.walk():
+            if opens is None:
+                parts.append(node)
+                continue
+            tag = node.tag
+            if opens:
+                starts.append(len(parts))
+                # the text of a list item stays on the line of its number
+                if node.paragraph and LIST_MARK.fullmatch(
+                        next((part for part in reversed(parts) if part.strip(" ")), "").lstrip(ORDINAL)):
+                    continue
+                if tag in BLOCKS or tag == "tr" or node.paragraph:
+                    parts.append("\n\n")
+                if tag in ("ol", "ul"):
+                    start = node.start or "1"
+                    lists.append(int(start) if tag == "ol" and start.isdecimal() and len(start) < 10 else None)
+                elif tag == "li":
+                    if lists and lists[-1] is not None:
+                        parts.append(f"{ORDINAL}{lists[-1]}. ")
+                        lists[-1] += 1
+                    else:
+                        parts.append("• ")
+                elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                    parts.append("#" * int(tag[1]) + " ")
+                elif tag in INLINE:
+                    inline += 1
+                    if inline == 1:
+                        parts.append(INLINE[tag])
+                continue
+            start = starts.pop()
+            if tag == "pre" and node.code:
+                # like Markdown fences
+                parts[start:] = ["\n\n(code skipped)"]
+            if tag == "tr" and parts and parts[-1] == " | ":
+                parts.pop()
+            if tag in BLOCKS or tag == "tr" or node.paragraph:
+                parts.append("\n\n")
+            elif tag in ("th", "td") and "".join(parts[start:]).strip():
+                parts.append(" | ")
+            elif tag in INLINE:
+                inline -= 1
+                if not inline:
+                    parts.append(chr(ord(INLINE[tag]) + 2))
+            elif tag in ("ol", "ul"):
+                lists.pop()
+        return "".join(parts)
+
+    def passage(self) -> Passage:
+        self._place_streamed()
+        self._reveal()
+        story = self._story()
+        lead = self._lead(story)
+        self._drop_link_lists(story)
+        return from_html(_emphasis("\n\n".join(self._render(node) for node in (*lead, story))))
 
 
 class _Line(NamedTuple):

@@ -3,6 +3,7 @@ import os
 import sys
 
 import shiboken6
+import truststore
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
@@ -34,6 +35,8 @@ def _hide_dock_icon():
 
 
 def main() -> int:
+    # a company proxy's certificate is in the system store, which Python ignores on macOS
+    truststore.inject_into_ssl()
     # GNOME ignores stay-on-top for Wayland windows but honours it for X11 ones
     if ("GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "") and os.environ.get("WAYLAND_DISPLAY")
             and "QT_QPA_PLATFORM" not in os.environ):

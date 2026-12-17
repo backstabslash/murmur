@@ -237,6 +237,143 @@ class SourceTests(unittest.TestCase):
         self.assertIn("actual story", passage.text)
         self.assertNotIn("Teaser", passage.text)
 
+    def test_body_without_paragraph_tags_keeps_its_text(self):
+        intro = "<main><header><h1>Guide</h1><p>What this guide covers, in one sentence.</p></header>"
+        for name, tag, end in (("marked spans", '<span data-as="p">', "</span>"), ("divs", "<div>", "</div>")):
+            for classes in ("mdx-content", "page"):
+                with self.subTest(name=name, classes=classes):
+                    story = "".join(f"{tag}Step {i} <span>explains</span> one more thing.{end}" for i in range(20))
+                    text = parse(f'{intro}<div class="{classes}">{story}</div></main>').text
+                    self.assertTrue(text.startswith("Guide\nWhat this guide covers, in one sentence.\nStep 0 explains"))
+                    self.assertTrue(text.endswith("\nStep 19 explains one more thing."))
+
+    def test_story_is_found_by_its_text_whatever_holds_it(self):
+        steps = "".join(f"<div>Step {i} explains one more thing.</div>" for i in range(20))
+        comments = "".join(f"<div class='comment'><div>Reply {i} has a lot to say about it.</div></div>" for i in range(20))
+        for name, page, first, last in [
+            ("no landmarks", f"<div><div><h1>Guide</h1><p>Intro.</p></div><div>{steps}</div></div>", "Guide", "Step 19"),
+            ("sidebar class", f'<p>We use cookies.</p><div class="sidebar-right"><main>{steps}</main></div>', "Step 0", "Step 19"),
+            ("hidden until scripts run", f"<p>Loading.</p><div hidden>{steps}</div>", "Step 0", "Step 19"),
+            ("collapsed sections", "<main><h1>Guide</h1>" + f"<div aria-hidden=true>{steps}</div>" * 2 + "</main>",
+             "Guide", "Step 19"),
+            ("forum", f'<main><h1>Thread</h1></main><div id="comments">{comments}</div>', "Reply 0", "Reply 19"),
+        ]:
+            with self.subTest(name=name):
+                lines = parse(page).text.split("\n")
+                self.assertTrue(any(line.startswith(first) for line in lines[:2]), lines[:2])
+                self.assertTrue(lines[-1].startswith(last), lines[-1])
+
+    def test_menus_inside_the_story_are_dropped(self):
+        story = "<p>A paragraph of the actual story.</p>" * 80
+        menu = "<ul>" + "".join(f'<li><a href="/{i}">Another language</a></li>' for i in range(30)) + "</ul>"
+        passage = parse(f"<main><h1>List</h1>{menu}{story}<p>See <a href=/>the source</a> for more.</p></main>")
+        self.assertTrue(passage.text.startswith("List\nA paragraph of the actual story."))
+        self.assertTrue(passage.text.endswith("See the source for more."))
+        self.assertIn("Another language", parse(f"<main><h1>Links</h1>{menu}</main>").text)
+
+    def test_streamed_parts_are_read_in_place(self):
+        part = "A part that arrived late and belongs in the middle."
+        passage = parse('<main><p>The story starts here.</p><template id="B:0"></template><p>The story ends here.</p></main>'
+                        f'<div hidden id="S:1"><p>{part}</p></div><script>$RC("B:0","S:1")</script>')
+        self.assertEqual(passage.text, f"The story starts here.\n{part}\nThe story ends here.")
+
+    def test_headline_in_a_hidden_header(self):
+        story = "<p>A paragraph of the actual story.</p>" * 3
+        passage = parse(f'<article><header class="post-header related"><h1>Headline</h1><a>Share</a></header>{story}</article>')
+        self.assertTrue(passage.text.startswith("Headline\nA paragraph"))
+        self.assertNotIn("Share", passage.text)
+
+    def test_hidden_code_does_not_reveal_menus(self):
+        code = "<div hidden><pre><code>" + "print(1) " * 200 + "</code></pre></div>"
+        passage = parse(f"<main><p>Pick a language for the example.</p>{code}<div hidden>All platforms</div></main>")
+        self.assertEqual(passage.text, "Pick a language for the example.")
+
+    def test_list_numbers_stay_with_text_on_the_next_line(self):
+        for tag, end in (("<p>", "</p>"), ('<span data-as="p">', "</span>")):
+            with self.subTest(tag=tag):
+                passage = parse(f"<ol>\n<li>\n{tag}Open it.{end}\n</li>\n<li>\n{tag}Close it.{end}\n</li>\n</ol>")
+                self.assertEqual(passage.text, "1. Open it.\n2. Close it.")
+
+    def test_text_beside_the_main_block_is_kept(self):
+        story = "<p>A paragraph of the actual story.</p>" * 30
+        for name, page, line in [
+            ("ending", f'<div class="entry-content"><div>{story}</div><p>Throw it away and call us.</p></div>',
+             "Throw it away and call us."),
+            ("opening", f"<article><p>The council closed the bridge.</p><div>{story}</div></article>",
+             "The council closed the bridge."),
+            ("heading", f"<article><h3>Council closes the old bridge</h3><div>{story}</div></article>",
+             "Council closes the old bridge"),
+            ("loose text", f"<article>The council closed the bridge.<div>{story}</div></article>",
+             "The council closed the bridge."),
+        ]:
+            with self.subTest(name=name):
+                self.assertIn(line, parse(page).text.split("\n"))
+
+    def test_short_story_does_not_reveal_the_page_around_it(self):
+        noise = "<p>A sentence that has nothing to do with the story.</p>" * 20
+        for wrapper in ("<footer>{}</footer>", "<div class='related'>{}</div>", "<div style='display:none'>{}</div>"):
+            for tag in ("article", "main"):
+                with self.subTest(wrapper=wrapper, tag=tag):
+                    page = f"<{tag}><h1>Hours</h1><p>Open from nine to five.</p></{tag}>" + wrapper.format(noise)
+                    self.assertNotIn("nothing to do", parse(page).text)
+
+    def test_hidden_part_of_the_story_outweighs_its_title_not_related_posts(self):
+        line = "<p>A paragraph of the actual story.</p>"
+        for name, hidden, found in (("the story", 40, True), ("related posts", 12, False)):
+            with self.subTest(name=name):
+                part = "<div class='sidebar-content'>" + "<p>What the hidden part has to say about it.</p>" * hidden + "</div>"
+                text = parse(f"<main><h1>Guide</h1>{line * 6}{part}</main>").text
+                self.assertEqual("hidden part" in text, found)
+
+    def test_small_box_beside_the_story_is_kept_only_if_it_is_the_same_kind(self):
+        story = "<p>A paragraph of the actual story.</p>" * 60
+        box = "<p>Some more words that sit in a small box.</p>" * 3
+        for name, kept in (("post", True), ("bio", False)):
+            with self.subTest(name=name):
+                text = parse(f'<main><div class="post">{story}</div><div class="{name}">{box}</div></main>').text
+                self.assertEqual("small box" in text, kept)
+
+    def test_ids_made_from_headings_do_not_hide_sections(self):
+        story = "<p>A paragraph of the actual story.</p>" * 10
+        for name in ("comments", "cookie-objects", "footer", "metadata"):
+            with self.subTest(name=name):
+                section = f'<section id="{name}"><h2 id="{name}">Topic</h2><p>What it does.</p></section>'
+                self.assertTrue(parse(f"<main>{story}{section}</main>").text.endswith("Topic\nWhat it does."))
+                self.assertNotIn("What it does.", parse(f'<main>{story}<div class="{name}"><p>What it does.</p></div></main>').text)
+
+    def test_consent_or_comments_class_on_the_page_wrapper(self):
+        story = "<h1>Privacy rules</h1>" + "<p>A paragraph of the actual story.</p>" * 30
+        for name in ("post category-gdpr", "wrap cookie-bar-open", "site comments-open"):
+            with self.subTest(name=name):
+                text = parse(f'<div class="{name}">{story}</div><div>Powered by a blog.</div>').text
+                self.assertTrue(text.startswith("Privacy rules\nA paragraph"))
+        notice = '<div class="cookie-notice">' + "<p>We and our partners store cookies.</p>" * 30 + "</div>"
+        self.assertEqual(parse(f"<p>Open from nine to five.</p>{notice}").text, "Open from nine to five.")
+
+    def test_table_with_a_linked_column_is_kept(self):
+        rows = "".join(f"<tr><td><a href=/>Computer {i}</a></td><td>10 ms</td><td>1981</td></tr>" for i in range(30))
+        passage = parse("<article>" + "<p>A paragraph of the actual story.</p>" * 60 + f"<table>{rows}</table></article>")
+        self.assertIn("Computer 29 | 10 ms | 1981", passage.text)
+
+    def test_headline_comes_from_the_story(self):
+        story = "<p>A paragraph of the actual story.</p>" * 10
+        for name, page, first in [
+            ("dialog", f"<main><h2>My post</h2>{story}<dialog><h1>Subscribe</h1></dialog></main>", "My post"),
+            ("related post", f"<article><h2>My post</h2>{story}</article><div class=related><article><h1>Other</h1>"
+                             "</article></div>", "My post"),
+            ("masthead", f'<header class="masthead"><h1>My post</h1></header><div>{story}</div>', "My post"),
+            ("sections", f"<article><header><h1>My post</h1></header><div>{story}<h1>Part</h1>{story}</div></article>",
+             "My post"),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(parse(page).text.split("\n")[0], first)
+        self.assertEqual(parse('<h1 class="sr-only">App</h1><div id="root"></div>').text, "")
+
+    def test_streamed_part_moved_twice(self):
+        passage = parse('<main><p>Start.</p><template id="B:0"></template><p>End.</p></main>'
+                        '<div hidden id="S:0"><p>Late.</p></div>' + '<script>$RC("B:0","S:0")</script>' * 2)
+        self.assertEqual(passage.text, "Start.\nLate.\nEnd.")
+
     def test_noise_class_on_a_wrapper_without_landmarks(self):
         story = "<p>A paragraph of the actual story.</p>" * 30
         passage = parse('<div class="header"><p>Site tagline.</p></div>'
